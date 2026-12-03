@@ -360,8 +360,9 @@ class GostManagerTest(unittest.TestCase):
             self.assertTrue(meta['metrics_addr'].startswith('127.0.0.1:'))
             cfg = json.loads((gost_root / 'current' / 'config.json').read_text(encoding='utf-8'))
             self.assertEqual(cfg['metrics']['addr'], meta['metrics_addr'])
+            self.assertTrue(cfg['api']['addr'].startswith('127.0.0.1:'))
             bindings = extract_config_bindings(SERVICE_GOST, cfg)
-            self.assertEqual(len(bindings), 2)  # forward tcp 12000 + metrics loopback tcp
+            self.assertEqual(len(bindings), 3)  # forward tcp 12000 + metrics loopback tcp + Web API loopback tcp
             self.assertEqual(bindings[0], PortBinding(SERVICE_GOST, 'tcp', '::', 12000))
 
             # Updating forwards reuses the stable loopback metrics port

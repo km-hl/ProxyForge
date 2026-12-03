@@ -22,7 +22,7 @@ AGENT_FILES = (
     "job_lease.py", "jobs.py", "landing_spec.py", "main.py", "nft_users.py",
     "proxyforge-agent.service", "proxyforge-caddy.service", "proxyforge-gost.service",
     "proxyforge-runtime.service", "proxyforge-runtime.socket",
-    "proxyforge-singbox.service", "README.md", "README.zh-CN.md",
+    "proxyforge-singbox.service", "proxyforge-singbox-instance.service", "README.md", "README.zh-CN.md",
     "runtime_client.py", "runtime_download.py", "runtime_engine.py",
     "runtime_helper.py", "runtime_spec.py", "self_upgrade.py", "singbox-release.json",
     "system_info.py", "traffic_collector.py", "install-compatibility.json", "LICENSE",

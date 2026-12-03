@@ -136,7 +136,7 @@ CLIENT_METADATA_ONLY_FIELDS = frozenset((
 _PROTOCOL_ALLOWED_SETTINGS = {
     'ss2022': {'name', 'server', 'listen_port', 'method', *_COMMON_OPTIONAL},
     'reality': {'name', 'server', 'listen_port', 'reality_public_key', 'reality_short_ids', 'fingerprint', *_COMMON_OPTIONAL},
-    'trojan': {'name', 'server', 'listen_port', *_COMMON_OPTIONAL},
+    'trojan': {'name', 'server', 'listen_port', 'fingerprint', *_COMMON_OPTIONAL},
     'anytls': {'name', 'server', 'listen_port', 'fingerprint', 'padding_scheme', *_COMMON_OPTIONAL},
     'vless-ws': {'name', 'server', 'listen_port', 'ws_path', *_COMMON_OPTIONAL},
     'hysteria2': {'name', 'server', 'listen_port', 'up_mbps', 'down_mbps', 'obfs', 'mport', 'hop_interval', *_COMMON_OPTIONAL},
@@ -648,6 +648,9 @@ def validate_settings(settings, protocol=None):
             raise ValueError('Unsupported client fingerprint')
         if 'padding_scheme' in settings:
             _validate_padding_scheme(settings['padding_scheme'])
+    elif resolved == 'trojan':
+        if 'fingerprint' in settings and settings['fingerprint'] not in FINGERPRINTS:
+            raise ValueError('Unsupported client fingerprint')
     elif resolved == 'vless-ws':
         if 'ws_path' in settings:
             _validate_ws_path(settings['ws_path'])
@@ -1355,6 +1358,7 @@ def client_node(identifier, agent_id, spec):
             'password': spec['password'],
             'sni': spec['domain'],
             'udp': True,
+            'client-fingerprint': spec.get('fingerprint', 'chrome'),
             '_managed_by': managed,
         }
     if protocol == 'anytls':
@@ -1412,3 +1416,120 @@ def client_node(identifier, agent_id, spec):
             node['down'] = spec['down_mbps']
         return node
     return None
+
+
+def _singbox_instance_key(inbound, used_keys):
+    """Derive a deterministic, systemd-safe instance name for one sing-box inbound."""
+    kind = re.sub(r'[^a-z0-9]+', '', str(inbound.get('type') or 'node').lower()) or 'node'
+    port = int(inbound.get('listen_port') or 0)
+    tag = str(inbound.get('tag') or '')
+    if tag.startswith('adopted-'):
+        suffix = re.sub(r'[^a-z0-9]+', '-', tag[len('adopted-'):].lower()).strip('-')[:24] or 'in'
+        base = f'adopted-{suffix}-{port}' if port else f'adopted-{suffix}'
+    else:
+        base = f'{kind}-{port}' if port else kind
+    key = base
+    idx = 2
+    while key in used_keys:
+        key = f'{base}-{idx}'
+        idx += 1
+    used_keys.add(key)
+    return key
+
+
+def split_runtime_configs(
+    spec,
+    *,
+    cert_path=None,
+    key_path=None,
+    caddy_port=None,
+    backend_port=None,
+    site_id='landing',
+    extra_overrides=None,
+):
+    """Split an aggregated landing spec into per-listener-group sing-box configs.
+
+    Each listener (individual port or shared-port auth_user group, plus each adopted inbound)
+    receives a self-contained sing-box JSON document containing only its own inbound, matching
+    route rules, referenced outbounds (including transitive detour hops), and local DNS when
+    needed. Adding or modifying one listener leaves all other listeners byte-for-byte unchanged.
+    """
+    full_cfg = runtime_config(
+        spec,
+        cert_path=cert_path,
+        key_path=key_path,
+        caddy_port=caddy_port,
+        backend_port=backend_port,
+        site_id=site_id,
+        extra_overrides=extra_overrides,
+    )
+    inbounds = list(full_cfg.get('inbounds') or [])
+    if not inbounds:
+        return {}
+
+    outbounds_by_tag = {
+        str(out.get('tag')): out
+        for out in (full_cfg.get('outbounds') or [])
+        if isinstance(out, dict) and out.get('tag')
+    }
+    all_rules = list(((full_cfg.get('route') or {}).get('rules')) or [])
+    route_final = str(((full_cfg.get('route') or {}).get('final')) or 'direct')
+    full_dns = full_cfg.get('dns')
+    log_cfg = dict(full_cfg.get('log') or {'level': 'warn'})
+
+    used_keys = set()
+    instances = {}
+    for inbound in inbounds:
+        tag = str(inbound.get('tag') or '')
+        inst_key = _singbox_instance_key(inbound, used_keys)
+        matched_rules = []
+        referenced_tags = []
+
+        for rule in all_rules:
+            rule_inbounds = rule.get('inbound')
+            if isinstance(rule_inbounds, list) and tag in rule_inbounds:
+                matched_rules.append(rule)
+                out_tag = rule.get('outbound')
+                if out_tag and out_tag not in referenced_tags:
+                    referenced_tags.append(out_tag)
+
+        # Resolve transitive detour dependencies so multi-hop chains remain intact.
+        needed_tags = []
+        queue = list(referenced_tags)
+        if not matched_rules and route_final in outbounds_by_tag:
+            queue.append(route_final)
+        if 'direct' in outbounds_by_tag and 'direct' not in queue:
+            queue.append('direct')
+        while queue:
+            cur = queue.pop(0)
+            if cur in needed_tags or cur not in outbounds_by_tag:
+                continue
+            needed_tags.append(cur)
+            detour = outbounds_by_tag[cur].get('detour')
+            if detour and detour not in needed_tags:
+                queue.append(detour)
+
+        # Preserve deterministic ordering matching full_cfg['outbounds'].
+        needed_set = set(needed_tags)
+        inst_outbounds = [
+            out for out in (full_cfg.get('outbounds') or [])
+            if isinstance(out, dict) and out.get('tag') in needed_set
+        ]
+        if not inst_outbounds:
+            inst_outbounds = [{'type': 'direct', 'tag': 'direct'}]
+
+        inst_cfg = {
+            'log': log_cfg,
+            'inbounds': [inbound],
+            'outbounds': inst_outbounds,
+        }
+        if full_dns and any('domain_resolver' in out for out in inst_outbounds):
+            inst_cfg['dns'] = full_dns
+        if matched_rules:
+            final_tag = route_final if route_final in needed_set else inst_outbounds[0]['tag']
+            inst_cfg['route'] = {'rules': matched_rules, 'final': final_tag}
+        elif route_final != 'direct' and route_final in needed_set:
+            inst_cfg['route'] = {'final': route_final}
+
+        instances[inst_key] = inst_cfg
+    return instances

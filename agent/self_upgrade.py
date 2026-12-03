@@ -40,6 +40,8 @@ SYSTEMD_UNITS = (
     'proxyforge-caddy.service',
     'proxyforge-gost.service',
 )
+SINGBOX_TEMPLATE_SOURCE = 'proxyforge-singbox-instance.service'
+SINGBOX_TEMPLATE_DEST = 'proxyforge-singbox@.service'
 MANAGED_DATAPLANE_UNITS = (
     'proxyforge-singbox.service',
     'proxyforge-caddy.service',
@@ -166,6 +168,7 @@ def apply_bundle(
         installed_files.append(rel)
 
     changed_units = []
+    runtime_installed = (systemd_dir / 'proxyforge-singbox.service').exists()
     for unit in SYSTEMD_UNITS:
         if unit not in extracted:
             continue
@@ -180,6 +183,17 @@ def apply_bundle(
         if old_bytes != new_bytes:
             _atomic_write_file(dest, new_bytes, 0o644, chown_root=chown_root)
             changed_units.append(unit)
+
+    if runtime_installed and SINGBOX_TEMPLATE_SOURCE in extracted:
+        dest = systemd_dir / SINGBOX_TEMPLATE_DEST
+        new_bytes = extracted[SINGBOX_TEMPLATE_SOURCE]
+        try:
+            old_bytes = dest.read_bytes()
+        except OSError:
+            old_bytes = None
+        if old_bytes != new_bytes:
+            _atomic_write_file(dest, new_bytes, 0o644, chown_root=chown_root)
+            changed_units.append(SINGBOX_TEMPLATE_DEST)
 
     _atomic_write_file(
         install_root / 'bundle-sha256',

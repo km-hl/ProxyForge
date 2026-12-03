@@ -11,6 +11,7 @@ Type=simple
 User=proxyforge-caddy
 Group=proxyforge-caddy
 ExecStart=/var/lib/proxyforge-runtime/services/caddy/current/caddy run --config /var/lib/proxyforge-runtime/services/caddy/current/Caddyfile --adapter caddyfile
+ExecReload=/var/lib/proxyforge-runtime/services/caddy/current/caddy reload --config /var/lib/proxyforge-runtime/services/caddy/current/Caddyfile --adapter caddyfile --force
 WorkingDirectory=/var/lib/proxyforge-runtime/services/caddy
 Restart=on-failure
 RestartSec=5
