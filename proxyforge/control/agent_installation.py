@@ -43,6 +43,7 @@ AGENT_BUNDLE_FILES = (
     "proxyforge-runtime.service",
     "proxyforge-runtime.socket",
     "proxyforge-singbox.service",
+    "proxyforge-singbox-instance.service",
     "README.md",
     "README.zh-CN.md",
     "runtime_client.py",
@@ -370,6 +371,9 @@ PY
 SERVER="${SERVER%/}"
 
 stop_existing_units() {
+    while IFS= read -r unit; do
+        [[ -n "$unit" ]] && systemctl stop "$unit" >/dev/null 2>&1 || true
+    done < <(systemctl list-units --all --no-legend --plain 'proxyforge-singbox@*.service' 2>/dev/null | awk '{print $1}')
     for unit in proxyforge-agent.service proxyforge-runtime.socket proxyforge-runtime.service \
                 proxyforge-singbox.service proxyforge-caddy.service proxyforge-gost.service; do
         systemctl stop "$unit" >/dev/null 2>&1 || true
@@ -379,8 +383,12 @@ stop_existing_units() {
 if [[ $REINSTALL -eq 1 ]]; then
     echo "正在清理旧版 ProxyForge Agent / Runtime 安装..."
     stop_existing_units
+    while IFS= read -r unit; do
+        [[ -n "$unit" ]] && systemctl disable "$unit" >/dev/null 2>&1 || true
+    done < <(systemctl list-units --all --no-legend --plain 'proxyforge-singbox@*.service' 2>/dev/null | awk '{print $1}')
+    rm -f /etc/systemd/system/multi-user.target.wants/proxyforge-singbox@*.service
     for unit in proxyforge-agent.service proxyforge-runtime.socket proxyforge-runtime.service \
-                proxyforge-singbox.service proxyforge-caddy.service proxyforge-gost.service; do
+                proxyforge-singbox.service proxyforge-singbox@.service proxyforge-caddy.service proxyforge-gost.service; do
         systemctl disable "$unit" >/dev/null 2>&1 || true
         rm -f "/etc/systemd/system/$unit"
     done
@@ -398,7 +406,7 @@ if [[ $UPGRADE -eq 1 ]]; then
     echo "正在原地升级 Agent 代码并保留原有配置与密钥..."
     systemctl stop proxyforge-agent.service >/dev/null 2>&1 || true
     install -d -m 0755 /opt/proxyforge-agent/agent
-    for file in "$STAGE"/agent/*.py "$STAGE"/agent/*.json "$STAGE/agent/LICENSE"; do
+    for file in "$STAGE"/agent/*.py "$STAGE"/agent/*.json "$STAGE/agent/proxyforge-singbox-instance.service" "$STAGE/agent/LICENSE"; do
         [[ -f "$file" ]] && install -m 0644 "$file" "/opt/proxyforge-agent/agent/$(basename "$file")"
     done
     install -m 0644 "$STAGE/agent/proxyforge-agent.service" /etc/systemd/system/proxyforge-agent.service
@@ -413,18 +421,21 @@ if [[ $UPGRADE -eq 1 ]]; then
             id "$acct" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$acct"
         done
         install -d -m 0755 /var/lib/proxyforge-runtime /var/lib/proxyforge-runtime/releases \
+            /var/lib/proxyforge-runtime/instances /var/lib/proxyforge-runtime/bin \
             /var/lib/proxyforge-runtime/services /var/lib/proxyforge-runtime/services/caddy \
             /var/lib/proxyforge-runtime/services/caddy/releases \
             /var/lib/proxyforge-runtime/services/gost /var/lib/proxyforge-runtime/services/gost/releases \
             /opt/proxyforge-agent/bin
         install -d -m 0700 -o proxyforge-caddy -g proxyforge-caddy /var/lib/proxyforge-runtime/services/caddy/state
         install -d -m 0700 -o proxyforge-gost -g proxyforge-gost /var/lib/proxyforge-runtime/services/gost/state
+        ln -sfn ../current/sing-box /var/lib/proxyforge-runtime/bin/sing-box
         ln -sfn /var/lib/proxyforge-runtime/current/sing-box /opt/proxyforge-agent/bin/sing-box
         ln -sfn /var/lib/proxyforge-runtime/services/caddy/current/caddy /opt/proxyforge-agent/bin/caddy
         ln -sfn /var/lib/proxyforge-runtime/services/gost/current/gost /opt/proxyforge-agent/bin/gost
         for unit in proxyforge-runtime.socket proxyforge-runtime.service proxyforge-singbox.service proxyforge-caddy.service proxyforge-gost.service; do
             install -m 0644 "$STAGE/agent/$unit" "/etc/systemd/system/$unit"
         done
+        install -m 0644 "$STAGE/agent/proxyforge-singbox-instance.service" /etc/systemd/system/proxyforge-singbox@.service
         for marker in deployment-protocol landing-protocol chain-protocol gost-protocol self-upgrade-protocol; do
             printf '1\n' > "/opt/proxyforge-agent/$marker"
             chmod 0644 "/opt/proxyforge-agent/$marker"

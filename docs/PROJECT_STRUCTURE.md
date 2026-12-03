@@ -43,8 +43,8 @@ ProxyForge/
 ### Agent (`agent/`)
 
 - **核心进程与通信**：`main.py`、`client.py`（严格 `ALLOWED_ENDPOINTS` 白名单）、`jobs.py`、`job_lease.py`、`system_info.py`（公网 IPv4/IPv6、`bundle_sha256`、`self_upgrade_protocol_version`、`nftables_capable` 上报）。
-- **多服务运行时与特权隔离**：`runtime_helper.py`（root Unix Socket `proxyforge-runtime.socket` 隔离特权操作）、`runtime_engine.py`（`RuntimeCoordinator`、跨服务端口冲突校验、配置字节未变跳过重启）、`runtime_download.py`（固定 SHA256 下载与 root 持久化 `gh-proxy` 镜像）、`runtime_spec.py`、`self_upgrade.py`（心跳感知 `latest_bundle_sha256`、SHA256 校验与按需平滑重启）。
-- **协议与数据面**：`landing_spec.py`（五大抗封锁协议、同端口 `auth_user` 合并、`outbound_mode: chain` 1–4 跳 `detour`、多用户 `routing_mark = 0x50460000 | mark_id` 与 `no_user_marks` 降级）、`acme_manager.py`（HTTP-01 / DNS-01）、`caddy_manager.py`（三模伪装站，禁用 HTTP/3 免占 UDP 443）、`adoption.py`（宿主机 `sing-box` / `xray` 扫描接管归还）、`gost_manager.py`（`go-gost` 转发/链/Best-Exit）、`nft_users.py`（`table inet proxyforge_users` 用户字节计数器）、`traffic_collector.py`（Prometheus + `nftables` 多 epoch 防重启回退增量上报）。
+- **多服务运行时与零中断特权隔离**：`runtime_helper.py`（root Unix Socket `proxyforge-runtime.socket` 隔离特权操作）、`runtime_engine.py`（`RuntimeCoordinator`、`SingboxInstanceManager` 按监听端口组独立托管 `proxyforge-singbox@<key>.service` 且新增/变更单节点不重启同机已有实例、`Caddy` `systemctl reload`、`go-gost` 回环 Web API 增量热同步并保持 Prometheus `epoch`、跨服务端口冲突校验）、`runtime_download.py`（固定 SHA256 下载与 root 持久化 `gh-proxy` 镜像）、`runtime_spec.py`、`self_upgrade.py`（心跳感知 `latest_bundle_sha256`、SHA256 校验与按需平滑重启）。
+- **协议与数据面**：`landing_spec.py`（五大抗封锁协议含 Trojan uTLS `client-fingerprint`、同端口 `auth_user` 合并、`split_runtime_configs` 按监听组拆分独立实例配置、`outbound_mode: chain` 1–4 跳 `detour`、多用户 `routing_mark = 0x50460000 | mark_id` 与 `no_user_marks` 降级）、`acme_manager.py`（HTTP-01 / DNS-01）、`caddy_manager.py`（三模伪装站，禁用 HTTP/3 免占 UDP 443）、`adoption.py`（宿主机 `sing-box` / `xray` 扫描接管归还）、`gost_manager.py`（`go-gost` 转发/链/Best-Exit 与回环 Web API 增量同步）、`nft_users.py`（`table inet proxyforge_users` 用户字节计数器）、`traffic_collector.py`（Prometheus + `nftables` 多 epoch 防重启回退增量上报）。
 
 ### 前端 (`static/`)
 

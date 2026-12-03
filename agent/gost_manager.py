@@ -1,9 +1,14 @@
 """Pure standard-library go-gost v3 forwarding, multi-hop chain, and Best Exit manager."""
+import base64
 import ipaddress
+import json
 import math
 import re
 import socket
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 GOST_CONFIG_ACTIONS = ('gost.apply', 'gost.remove')
 FORWARD_PROTOCOLS = frozenset(('tcp', 'udp', 'tcp+udp'))
@@ -459,8 +464,21 @@ def _render_relay_service(svc):
     }
 
 
-def render_gost_config(spec, *, metrics_addr=None, selected_exits=None):
+def render_gost_config(spec, *, metrics_addr=None, api_config=None, selected_exits=None):
     """Render validated forward/chain/Best-Exit specification to go-gost v3 JSON."""
+    api_block = None
+    if isinstance(api_config, dict) and api_config.get('addr'):
+        host, _ = validate_host_port(str(api_config['addr']), 'api_addr')
+        if host not in ('127.0.0.1', '::1', '[::1]'):
+            raise ValueError('api_addr must be loopback only')
+        api_block = {'addr': str(api_config['addr'])}
+        auth = api_config.get('auth')
+        if isinstance(auth, dict) and (auth.get('username') or auth.get('password')):
+            api_block['auth'] = {
+                'username': str(auth.get('username') or ''),
+                'password': str(auth.get('password') or ''),
+            }
+
     has_items = bool(spec.get('forwards') or spec.get('chains') or spec.get('relay_services') or spec.get('best_exit_groups'))
     validate_spec('gost.apply' if has_items else 'gost.remove', spec)
     if not has_items:
@@ -504,7 +522,86 @@ def render_gost_config(spec, *, metrics_addr=None, selected_exits=None):
     if effective_metrics:
         validate_host_port(effective_metrics, 'metrics_addr')
         rendered['metrics'] = {'addr': effective_metrics, 'path': '/metrics'}
+    if api_block is not None:
+        rendered['api'] = api_block
     return rendered
+
+
+def _canonical_json(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'))
+
+
+def sync_gost_via_api(api_config, old_config, new_config, *, timeout=5.0, opener=None):
+    """Apply incremental chain/service changes to a running go-gost v3 Web API without restart.
+
+    Returns a summary dict (`added`, `updated`, `deleted` counts) on success, or raises
+    OSError/ValueError if the loopback API cannot be reached or rejects any update so the
+    caller can safely fall back to a full service restart.
+    """
+    if not isinstance(api_config, dict) or not api_config.get('addr'):
+        raise ValueError('Missing loopback go-gost API config')
+    addr = str(api_config['addr']).strip()
+    host, _ = validate_host_port(addr, 'api_addr')
+    if host not in ('127.0.0.1', '::1', '[::1]'):
+        raise ValueError('Refusing non-loopback go-gost API endpoint')
+
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'ProxyForge-gost-sync'}
+    auth = api_config.get('auth')
+    if isinstance(auth, dict) and (auth.get('username') or auth.get('password')):
+        raw_auth = f"{auth.get('username') or ''}:{auth.get('password') or ''}".encode('utf-8')
+        headers['Authorization'] = 'Basic ' + base64.b64encode(raw_auth).decode('ascii')
+
+    http = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _call(method, path, body=None):
+        url = f'http://{addr}{path}'
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with http.open(req, timeout=timeout) as resp:
+            status = getattr(resp, 'status', 200)
+            if not 200 <= status < 300:
+                raise OSError(f'go-gost API returned HTTP {status}')
+            return resp.read(65536)
+
+    old_chains = {c['name']: c for c in (old_config.get('chains') or []) if isinstance(c, dict) and c.get('name')}
+    new_chains = {c['name']: c for c in (new_config.get('chains') or []) if isinstance(c, dict) and c.get('name')}
+    old_svcs = {s['name']: s for s in (old_config.get('services') or []) if isinstance(s, dict) and s.get('name')}
+    new_svcs = {s['name']: s for s in (new_config.get('services') or []) if isinstance(s, dict) and s.get('name')}
+
+    counts = {'chains_added': 0, 'chains_updated': 0, 'chains_deleted': 0,
+              'services_added': 0, 'services_updated': 0, 'services_deleted': 0}
+
+    # 1. Create / update chains first so newly created services can reference them.
+    for name, chain in new_chains.items():
+        if name not in old_chains:
+            _call('POST', '/config/chains', chain)
+            counts['chains_added'] += 1
+        elif _canonical_json(old_chains[name]) != _canonical_json(chain):
+            _call('PUT', '/config/chains/' + urllib.parse.quote(name, safe=''), chain)
+            counts['chains_updated'] += 1
+
+    # 2. Remove deleted services first (releases ports before possible port reuse).
+    for name in list(old_svcs):
+        if name not in new_svcs:
+            _call('DELETE', '/config/services/' + urllib.parse.quote(name, safe=''))
+            counts['services_deleted'] += 1
+
+    # 3. Update changed services & add new services; untouched services stay connected.
+    for name, svc in new_svcs.items():
+        if name not in old_svcs:
+            _call('POST', '/config/services', svc)
+            counts['services_added'] += 1
+        elif _canonical_json(old_svcs[name]) != _canonical_json(svc):
+            _call('PUT', '/config/services/' + urllib.parse.quote(name, safe=''), svc)
+            counts['services_updated'] += 1
+
+    # 4. Delete obsolete chains after services no longer reference them.
+    for name in list(old_chains):
+        if name not in new_chains:
+            _call('DELETE', '/config/chains/' + urllib.parse.quote(name, safe=''))
+            counts['chains_deleted'] += 1
+
+    return counts
 
 
 def combine_loss_percent(entry_loss, exit_loss):

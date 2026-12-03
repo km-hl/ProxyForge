@@ -207,6 +207,7 @@ def build_minimal_mihomo_config(
         'ipv6': True,
         'unified-delay': True,
         'tcp-concurrent': True,
+        'global-client-fingerprint': 'chrome',
         'sniffer': copy.deepcopy(MINIMAL_SNIFFER),
         'dns': copy.deepcopy(MINIMAL_ANTI_LEAK_DNS),
     }

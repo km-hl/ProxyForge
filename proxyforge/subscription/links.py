@@ -449,6 +449,20 @@ def _uri_host(server: str) -> str:
     return text
 
 
+_CERT_PIN_RE = re.compile(r"^(?:[0-9a-fA-F]{32,128}|(?:[0-9a-fA-F]{2}:){15,63}[0-9a-fA-F]{2})$")
+
+
+def _utls_client_fingerprint(proxy: dict) -> str:
+    """Return uTLS client fingerprint without leaking TLS cert SHA256 pins as fp=."""
+    client_fp = str(proxy.get("client-fingerprint") or "").strip()
+    if client_fp:
+        return client_fp
+    legacy_fp = str(proxy.get("fingerprint") or "").strip()
+    if legacy_fp and not _CERT_PIN_RE.fullmatch(legacy_fp):
+        return legacy_fp
+    return ""
+
+
 def render_proxy_uri(proxy: dict) -> str:
     """Serialize a normalized Mihomo proxy dictionary into a standard share URI."""
     if not isinstance(proxy, dict):
@@ -483,8 +497,9 @@ def render_proxy_uri(proxy: dict) -> str:
             params["security"] = "tls" if proxy.get("tls") else "none"
         if proxy.get("servername") or proxy.get("sni"):
             params["sni"] = proxy.get("servername") or proxy.get("sni")
-        if proxy.get("client-fingerprint") or proxy.get("fingerprint"):
-            params["fp"] = proxy.get("client-fingerprint") or proxy.get("fingerprint")
+        client_fp = _utls_client_fingerprint(proxy)
+        if client_fp:
+            params["fp"] = client_fp
         if proxy.get("flow"):
             params["flow"] = proxy["flow"]
         network = str(proxy.get("network") or "tcp").lower()
@@ -509,6 +524,9 @@ def render_proxy_uri(proxy: dict) -> str:
         params = {}
         if proxy.get("sni") or proxy.get("servername"):
             params["sni"] = proxy.get("sni") or proxy.get("servername")
+        client_fp = _utls_client_fingerprint(proxy)
+        if client_fp:
+            params["fp"] = client_fp
         network = str(proxy.get("network") or "tcp").lower()
         if network != "tcp":
             params["type"] = network
@@ -580,6 +598,9 @@ def render_proxy_uri(proxy: dict) -> str:
         params = {}
         if proxy.get("sni"):
             params["sni"] = proxy["sni"]
+        client_fp = _utls_client_fingerprint(proxy)
+        if client_fp:
+            params["fp"] = client_fp
         if proxy.get("skip-cert-verify"):
             params["insecure"] = "1"
         qs = f"?{urllib.parse.urlencode(params)}" if params else ""

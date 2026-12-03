@@ -350,3 +350,68 @@ test('Phase 10.5: dedicated multi-user panel removes dead inputs, escapes node p
     assert.equal(copied.length, 1);
     assert.match(copied[0].text, /^https:\/\/panel\.example\/sub\/pfsub_newtoken1234567890\?name=ProxyForge-alice$/);
 });
+
+test('Phase 11.2: deployment modal exposes uTLS client-fingerprint selector for Trojan', async () => {
+    const calls = [];
+    const agent = {
+        id: 'b'.repeat(32),
+        name: 'HK-01',
+        status: 'online',
+        compatible: true,
+        public_ipv4: '203.0.113.10',
+        metadata: {
+            supported: true,
+            job_protocol_version: 1,
+            runtime_protocol_version: 1,
+            landing_protocol_version: 1,
+            deployment_protocol_version: 1,
+        },
+    };
+    const h = createModalHarness(async (url, opts) => {
+        calls.push({ url, opts });
+        if (url.endsWith('/nodes') && (!opts || !opts.method)) {
+            return { ok: true, status: 200, json: async () => ({ nodes: [], public_ipv4: '203.0.113.10', public_ipv6: '' }) };
+        }
+        if (url.endsWith('/ss-landings')) {
+            return { ok: true, status: 200, json: async () => ({ landings: [] }) };
+        }
+        if (url.endsWith('/nodes') && opts && opts.method === 'POST') {
+            return { ok: true, status: 200, json: async () => ({ id: 'tr1', restarted: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    // Attach real event listeners on protocol select so changing protocol updates visibility
+    const listeners = new Map();
+    const origGetById = h.ctx.document.getElementById;
+    h.ctx.document.getElementById = id => {
+        const el = origGetById(id);
+        if (el && !el._patched) {
+            el._patched = true;
+            el.addEventListener = (ev, fn) => {
+                const key = id + ':' + ev;
+                if (!listeners.has(key)) listeners.set(key, []);
+                listeners.get(key).push(fn);
+            };
+        }
+        return el;
+    };
+
+    await h.ctx.showAgentDeployment(agent, '__new__');
+    h.nodes.get('deployment-protocol').value = 'trojan';
+    for (const fn of (listeners.get('deployment-protocol:change') || [])) fn();
+
+    assert.equal(h.nodes.get('deployment-reality-ext-fields').hidden, false, 'Trojan must show uTLS fingerprint selector');
+    h.nodes.get('deployment-name').value = 'HK-Trojan';
+    h.nodes.get('deployment-server').value = 'hk.example.com';
+    h.nodes.get('deployment-port').value = '8443';
+    h.nodes.get('deployment-domain').value = 'hk.example.com';
+    h.nodes.get('deployment-fingerprint').value = 'safari';
+    await h.ctx.modalConfirmAction();
+
+    const postCall = calls.find(c => c.opts && c.opts.method === 'POST' && c.url.endsWith('/nodes'));
+    assert.ok(postCall, 'Must POST Trojan deployment');
+    const payload = JSON.parse(postCall.opts.body);
+    assert.equal(payload.protocol, 'trojan');
+    assert.equal(payload.settings.fingerprint, 'safari');
+});

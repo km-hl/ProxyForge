@@ -100,8 +100,16 @@ def singbox_status():
         result["version"] = version.stdout.splitlines()[0][:128] if version.returncode == 0 and version.stdout else ""
         active = subprocess.run(["/usr/bin/systemctl", "is-active", "proxyforge-singbox.service"],
                                 capture_output=True, text=True, timeout=3)
-        result["running"] = active.returncode == 0
-        result["status"] = "running" if result["running"] else "stopped"
+        running = active.returncode == 0
+        if not running:
+            multi = subprocess.run(
+                ["/usr/bin/systemctl", "list-units", "--type=service", "--state=active", "--no-legend", "--plain",
+                 "proxyforge-singbox@*.service"],
+                capture_output=True, text=True, timeout=3,
+            )
+            running = multi.returncode == 0 and any(line.strip() for line in (multi.stdout or "").splitlines())
+        result["running"] = running
+        result["status"] = "running" if running else "stopped"
     except (OSError, subprocess.TimeoutExpired):
         result["status"] = "unknown"
     return result

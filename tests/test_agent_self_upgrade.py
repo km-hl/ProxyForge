@@ -40,6 +40,8 @@ class AgentSelfUpgradeTests(unittest.TestCase):
         unit = (Path(__file__).resolve().parents[1] / 'agent' / 'proxyforge-singbox.service').read_text(encoding='utf-8')
         self.assertIn('CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN', unit)
         self.assertIn('AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN', unit)
+        runtime_unit = (Path(__file__).resolve().parents[1] / 'agent' / 'proxyforge-runtime.service').read_text(encoding='utf-8')
+        self.assertIn('ReadWritePaths=/var/lib/proxyforge-runtime /opt/proxyforge-agent /etc/systemd/system', runtime_unit)
 
     def test_quick_install_persists_bundle_sha_and_restarts_singbox_on_upgrade(self):
         _, digest = build_agent_bundle()
@@ -103,8 +105,9 @@ class AgentSelfUpgradeTests(unittest.TestCase):
             )
             self.assertTrue(result['upgraded'])
             self.assertEqual(result['sha256'], digest)
-            self.assertEqual(result['changed_units'], ['proxyforge-singbox.service'])
+            self.assertEqual(result['changed_units'], ['proxyforge-singbox.service', 'proxyforge-singbox@.service'])
             self.assertEqual(result['restarted_dataplane'], ['proxyforge-singbox.service'])
+            self.assertTrue((systemd / 'proxyforge-singbox@.service').is_file())
             self.assertTrue((root / 'agent' / 'self_upgrade.py').is_file())
             self.assertEqual((root / 'bundle-sha256').read_text(encoding='utf-8').strip(), digest)
             self.assertEqual((root / 'self-upgrade-protocol').read_text(encoding='utf-8').strip(), '1')

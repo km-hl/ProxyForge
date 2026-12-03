@@ -7,6 +7,20 @@ class UnsupportedSingboxNode(ValueError):
     pass
 
 
+_CERT_PIN_RE = re.compile(r'^(?:[0-9a-fA-F]{32,128}|(?:[0-9a-fA-F]{2}:){15,63}[0-9a-fA-F]{2})$')
+
+
+def _extract_utls_fingerprint(proxy: Dict[str, Any]) -> str:
+    """Return uTLS client fingerprint without confusing it with TLS cert SHA256 pins."""
+    client_fp = str(proxy.get('client-fingerprint') or '').strip()
+    if client_fp:
+        return client_fp
+    legacy_fp = str(proxy.get('fingerprint') or '').strip()
+    if legacy_fp and not _CERT_PIN_RE.fullmatch(legacy_fp):
+        return legacy_fp
+    return ''
+
+
 def _tls_block(proxy: Dict[str, Any], *, sni_default: str = '') -> Optional[Dict[str, Any]]:
     reality = proxy.get('reality-opts')
     tls_enabled = bool(proxy.get('tls')) or bool(reality) or proxy.get('type') in {'trojan', 'hysteria2', 'tuic', 'anytls'}
@@ -21,11 +35,9 @@ def _tls_block(proxy: Dict[str, Any], *, sni_default: str = '') -> Optional[Dict
     alpn = proxy.get('alpn')
     if isinstance(alpn, list) and alpn:
         tls['alpn'] = [str(item) for item in alpn]
-    fp = proxy.get('client-fingerprint') or proxy.get('fingerprint')
-    if fp and reality:
-        tls['utls'] = {'enabled': True, 'fingerprint': str(fp)}
-    elif fp:
-        tls['utls'] = {'enabled': True, 'fingerprint': str(fp)}
+    fp = _extract_utls_fingerprint(proxy)
+    if fp:
+        tls['utls'] = {'enabled': True, 'fingerprint': fp}
     if isinstance(reality, dict) and reality.get('public-key'):
         rel = {'enabled': True, 'public_key': str(reality['public-key'])}
         if reality.get('short-id'):

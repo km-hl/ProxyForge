@@ -1098,7 +1098,7 @@ async function showAgentDeployment(agent, initialNodeId = null) {
         }
         const tlsMode = tlsModeEl.value || meta.tlsModes[0][0];
         document.getElementById('deployment-tls-section').hidden = proto === 'ss2022';
-        document.getElementById('deployment-reality-ext-fields').hidden = proto === 'ss2022' || proto === 'hysteria2' || proto === 'trojan';
+        document.getElementById('deployment-reality-ext-fields').hidden = proto === 'ss2022' || proto === 'hysteria2';
         document.getElementById('deployment-reality-pubkey').closest('.form-group').hidden = proto !== 'reality';
         document.getElementById('deployment-reality-shortids').closest('.form-group').hidden = proto !== 'reality';
         document.getElementById('deployment-ss2022-fields').hidden = proto !== 'ss2022';
@@ -1273,7 +1273,7 @@ async function showAgentDeployment(agent, initialNodeId = null) {
             if (pub) settings.reality_public_key = pub;
             if (sids.length) settings.reality_short_ids = sids;
         }
-        if (proto === 'anytls') {
+        if (proto === 'anytls' || proto === 'trojan') {
             settings.fingerprint = document.getElementById('deployment-fingerprint').value;
         }
         if (proto === 'hysteria2') {

@@ -34,12 +34,15 @@ from .landing_spec import (
     deployment_tls_plan,
     runtime_config as landing_config,
     shared_listener_guests,
+    split_runtime_configs,
 )
 from .nft_users import NftUserCounters
 from .chain_spec import CHAIN_ACTIONS, runtime_config as chain_config
-from .gost_manager import GOST_CONFIG_ACTIONS, render_gost_config
+from .gost_manager import GOST_CONFIG_ACTIONS, render_gost_config, sync_gost_via_api
 
 UNIT = 'proxyforge-singbox.service'
+SINGBOX_TEMPLATE_UNIT = 'proxyforge-singbox@.service'
+SYSTEMD_UNIT_DIR = Path('/etc/systemd/system')
 EMPTY_CONFIG = {'log': {'level': 'warn'}, 'inbounds': [], 'outbounds': [{'type': 'direct', 'tag': 'direct'}]}
 STARTUP_HEALTH_TIMEOUT = 20.0
 HEALTH_POLL_INTERVAL = 0.5
@@ -65,6 +68,10 @@ class RollbackFailed(Exception):
     pass
 
 
+class HotReloadUnavailable(Exception):
+    """Raised when an incremental hot-reload cannot run and a full restart is required."""
+
+
 @dataclass(frozen=True)
 class RuntimeProfile:
     service: str
@@ -82,6 +89,7 @@ class RuntimeProfile:
     start_action: str = ''
     stop_action: str = ''
     rollback_action: str = ''
+    supports_reload: bool = False
 
     def check_command(self, release_dir):
         if not self.check_args:
@@ -132,6 +140,7 @@ CADDY_PROFILE = RuntimeProfile(
     start_action='caddy.start',
     stop_action='caddy.stop',
     rollback_action='caddy.rollback',
+    supports_reload=True,
 )
 
 GOST_PROFILE = RuntimeProfile(
@@ -362,6 +371,11 @@ def _extract_gost_bindings(service, config):
         m_host, m_port = _parse_addr_host_port(metrics.get('addr'))
         if m_port is not None:
             bindings.append(PortBinding(service, 'tcp', m_host, m_port))
+    api_cfg = config.get('api')
+    if isinstance(api_cfg, dict) and api_cfg.get('addr'):
+        a_host, a_port = _parse_addr_host_port(api_cfg.get('addr'))
+        if a_port is not None:
+            bindings.append(PortBinding(service, 'tcp', a_host, a_port))
     return bindings
 
 
@@ -403,6 +417,19 @@ def collect_active_bindings(service_roots, *, exclude_service=None):
         profile = RUNTIME_PROFILES.get(service)
         if not profile:
             continue
+        if service == SERVICE_SINGBOX:
+            instances_dir = Path(root) / 'instances'
+            if instances_dir.is_dir():
+                inst_configs = sorted(
+                    p / profile.config_filename
+                    for p in instances_dir.iterdir()
+                    if p.is_dir() and not p.is_symlink() and not p.name.startswith('.')
+                    and (p / profile.config_filename).is_file()
+                )
+                if inst_configs:
+                    for cfg_file in inst_configs:
+                        bindings.extend(extract_config_bindings(service, cfg_file.read_text(encoding='utf-8')))
+                    continue
         config_path = Path(root) / 'current' / profile.config_filename
         if not config_path.is_file():
             continue
@@ -492,6 +519,8 @@ def write_text(path, text, mode=0o600):
             output.write(text)
             output.flush()
             os.fsync(output.fileno())
+        if os.name == 'posix':
+            os.chmod(temporary, mode)
         os.replace(temporary, path)
         sync_directory(path.parent)
     finally:
@@ -568,16 +597,56 @@ class SystemBackend:
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=_probe_timeout(5, deadline)).returncode == 0
 
-    def matches(self, release, *, deadline=None):
-        if not self.active(deadline=deadline):
-            return False
+    def _main_pid(self, *, deadline=None):
         value = subprocess.run(['/usr/bin/systemctl', 'show', '--property=MainPID', '--value', self.profile.unit],
                                capture_output=True, text=True, timeout=_probe_timeout(5, deadline))
         pid = value.stdout.strip()
         if value.returncode or not pid.isdigit() or int(pid) <= 1:
+            return None
+        return pid
+
+    def _running_exe_release(self, *, deadline=None):
+        """Return relative `'releases/<id>'` currently executed by MainPID, if any."""
+        try:
+            if not self.active(deadline=deadline):
+                return None
+            pid = self._main_pid(deadline=deadline)
+            if not pid:
+                return None
+            exe = Path('/proc/' + pid + '/exe').resolve(strict=True)
+            if exe.name == self.profile.binary_name and re.fullmatch(r'[a-f0-9]{32}', exe.parent.name):
+                return 'releases/' + exe.parent.name
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _exe_compatible(self, pid, release, *, allow_hot_sibling=True):
+        exe = Path('/proc/' + pid + '/exe').resolve(strict=True)
+        target = (release / self.profile.binary_name).resolve(strict=True)
+        if exe == target:
+            return True
+        if not allow_hot_sibling:
+            return False
+        # Hot-reloaded Caddy / go-gost keeps its original process PID & exe path while
+        # serving a newer sibling release of the identical binary version.
+        if (self.profile.supports_reload or self.profile.service == SERVICE_GOST) and exe.name == self.profile.binary_name:
+            if exe.parent.parent == release.parent:
+                try:
+                    live_ver = json.loads((exe.parent / 'release.json').read_text(encoding='utf-8'))['version']
+                    want_ver = json.loads((release / 'release.json').read_text(encoding='utf-8'))['version']
+                    return live_ver == want_ver
+                except (OSError, ValueError, KeyError):
+                    return False
+        return False
+
+    def matches(self, release, *, deadline=None, allow_hot_sibling=True):
+        if not self.active(deadline=deadline):
+            return False
+        pid = self._main_pid(deadline=deadline)
+        if not pid:
             return False
         try:
-            if Path('/proc/' + pid + '/exe').resolve(strict=True) != (release / self.profile.binary_name).resolve(strict=True):
+            if not self._exe_compatible(pid, release, allow_hot_sibling=allow_hot_sibling):
                 return False
             config_text = (release / self.profile.config_filename).read_text()
             for host, port in _probe_tcp_targets(self.profile, config_text):
@@ -594,14 +663,7 @@ class SystemBackend:
         if self.active():
             raise ValueError('Runtime did not stop')
 
-    def activate(self, release):
-        if self.matches(release):
-            return
-        # A never-started unit may have no loaded failure state yet.
-        subprocess.run(['/usr/bin/systemctl', 'reset-failed', self.profile.unit], check=False, timeout=5,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(['/usr/bin/systemctl', 'restart', self.profile.unit], check=True, timeout=30,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def _wait_healthy(self, release, *, allow_hot_sibling=True):
         # Type=simple can report started before exec and listener readiness.
         # Allow one bounded initial grace, then keep the existing stable checks.
         deadline = time.monotonic() + STARTUP_HEALTH_TIMEOUT
@@ -612,7 +674,7 @@ class SystemBackend:
                 raise ValueError('Runtime failed health verification')
             time.sleep(min(HEALTH_POLL_INTERVAL, remaining))
             try:
-                matched = self.matches(release, deadline=deadline)
+                matched = self.matches(release, deadline=deadline, allow_hot_sibling=allow_hot_sibling)
             except subprocess.TimeoutExpired:
                 if healthy:
                     raise ValueError('Runtime failed health verification') from None
@@ -623,6 +685,26 @@ class SystemBackend:
                 raise ValueError('Runtime failed health verification')
             if matched:
                 healthy += 1
+
+    def reload(self, release):
+        """Trigger zero-downtime `systemctl reload` for profiles with native reload (e.g., Caddy)."""
+        if not self.profile.supports_reload or not self.active():
+            raise HotReloadUnavailable('Profile or service not ready for reload')
+        result = subprocess.run(['/usr/bin/systemctl', 'reload', self.profile.unit], check=False, timeout=20,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode != 0:
+            raise HotReloadUnavailable('systemctl reload failed')
+        self._wait_healthy(release, allow_hot_sibling=True)
+
+    def activate(self, release):
+        if self.matches(release, allow_hot_sibling=False):
+            return
+        # A never-started unit may have no loaded failure state yet.
+        subprocess.run(['/usr/bin/systemctl', 'reset-failed', self.profile.unit], check=False, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['/usr/bin/systemctl', 'restart', self.profile.unit], check=True, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._wait_healthy(release, allow_hot_sibling=False)
 
 
 class RuntimeEngine:
@@ -726,6 +808,11 @@ class RuntimeEngine:
 
     def prune(self):
         keep = {self.pointer('current'), self.pointer('previous')}
+        running_exe_fn = getattr(self.backend, '_running_exe_release', None)
+        if callable(running_exe_fn):
+            live_rel = running_exe_fn()
+            if live_rel:
+                keep.add(live_rel)
         for path in (self.root / 'releases').iterdir():
             if re.fullmatch(r'[a-f0-9]{32}', path.name) and 'releases/' + path.name not in keep:
                 if path.is_symlink() or not path.is_dir():
@@ -842,7 +929,19 @@ class RuntimeEngine:
             guard()
             self.set_pointer('current', new)
             if running:
-                if not self.backend.matches(self.root / new):
+                use_reload = (
+                    not unchanged
+                    and already_running
+                    and same_version
+                    and self.profile.supports_reload
+                    and hasattr(self.backend, 'reload')
+                )
+                if use_reload:
+                    try:
+                        self.backend.reload(self.root / new)
+                    except HotReloadUnavailable:
+                        self.backend.activate(self.root / new)
+                elif not self.backend.matches(self.root / new):
                     self.backend.activate(self.root / new)
             else:
                 self.backend.stop()
@@ -853,11 +952,523 @@ class RuntimeEngine:
                 self.rollback(transaction)
             raise
 
+    def apply_hot(self, job, hot_sync_fn, guard=lambda: None, *, render_overrides=None):
+        """Apply a live config change via external hot-reload API without restarting the process.
+
+        Raises `HotReloadUnavailable` if preconditions are not met or live sync fails before
+        commit so the caller can seamlessly fall back to standard `apply()`.
+        """
+        validate_runtime_job(job)
+        self.recover()
+        receipt = self.receipts().get(job['id'])
+        if receipt:
+            if receipt['revision'] != job['deployment_revision']:
+                raise ValueError('Job identity changed')
+            return receipt['result']
+        guard()
+        current, previous = self.pointer('current'), self.pointer('previous')
+        if not current or not self.backend.active():
+            raise HotReloadUnavailable('Service is not running')
+        pinned = self.profile.release or RELEASE
+        try:
+            live_version = json.loads((self.root / current / 'release.json').read_text(encoding='utf-8'))['version']
+        except (OSError, ValueError, KeyError):
+            raise HotReloadUnavailable('Cannot determine live binary version') from None
+        if live_version != pinned['version']:
+            raise HotReloadUnavailable('Binary version upgrade requires restart')
+
+        action = job['type']
+        old_config = self._read_config(current)
+        rendered_config = self._render_job_config(action, job, current, render_overrides=render_overrides)
+        old_text = json.dumps(old_config) if self.profile.config_format == 'json' else old_config
+        new_text = json.dumps(rendered_config) if self.profile.config_format == 'json' else rendered_config
+        if old_text == new_text:
+            return self.apply(job, guard, render_overrides=render_overrides)
+
+        validate_port_allocation(self.profile.service, rendered_config, service_roots=self.service_roots)
+
+        new = 'releases/' + job['id']
+        candidate = self.root / new
+        if candidate.exists():
+            if candidate.is_symlink() or new in (current, previous):
+                raise ValueError('Release identity collision')
+            shutil.rmtree(candidate)
+        candidate.mkdir(mode=0o750)
+        try:
+            shutil.copy2(self.root / current / self.profile.binary_name, candidate / self.profile.binary_name)
+            release_info = json.loads((self.root / current / 'release.json').read_text(encoding='utf-8'))
+            self._write_config(candidate, rendered_config)
+            write_json(candidate / 'release.json', release_info, 0o644)
+            self.backend.check(candidate)
+            sync_directory(candidate)
+            sync_directory(candidate.parent)
+            guard()
+        except BaseException:
+            shutil.rmtree(candidate, ignore_errors=True)
+            raise
+
+        try:
+            hot_sync_fn(old_config, rendered_config)
+        except Exception as exc:
+            shutil.rmtree(candidate, ignore_errors=True)
+            raise HotReloadUnavailable('Hot sync failed') from exc
+
+        transaction = {
+            'job': {key: job[key] for key in ('id', 'type', 'payload', 'deployment_revision')},
+            'old': current,
+            'previous': previous,
+            'new': new,
+            'was_running': True,
+            'running': True,
+        }
+        if action in CONFIG_ACTIONS:
+            transaction['job']['deployment'] = job['deployment']
+        write_json(self.root / 'transaction.json', transaction)
+        try:
+            self.set_pointer('current', new)
+            wait_fn = getattr(self.backend, '_wait_healthy', None)
+            if callable(wait_fn):
+                wait_fn(candidate)
+            return self.finish(transaction, guard)
+        except Exception:
+            if job['id'] not in self.receipts():
+                self.rollback(transaction)
+            raise
+
+
+class SingboxInstanceManager:
+    """Manage independent per-listener `proxyforge-singbox@<key>.service` systemd instances.
+
+    Each listener port (or shared-port auth_user group, plus each adopted inbound) runs in its
+    own lightweight systemd template instance so adding, modifying, or removing one node never
+    interrupts active connections on unrelated ports of the same host.
+    """
+
+    _KEY_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
+
+    def __init__(
+        self,
+        root,
+        *,
+        backend=None,
+        systemd_dir=SYSTEMD_UNIT_DIR,
+        systemctl_runner=None,
+        probe_tcp=True,
+    ):
+        self.root = Path(root)
+        self.backend = backend
+        self.systemd_dir = Path(systemd_dir)
+        self._systemctl_runner = systemctl_runner
+        self._probe_tcp = probe_tcp
+
+    @property
+    def instances_dir(self):
+        return self.root / 'instances'
+
+    @property
+    def bin_link(self):
+        return self.root / 'bin' / 'sing-box'
+
+    def template_source(self):
+        return Path(__file__).resolve().with_name('proxyforge-singbox-instance.service')
+
+    def enabled(self):
+        if self._systemctl_runner is not None:
+            return True
+        if (self.systemd_dir / SINGBOX_TEMPLATE_UNIT).is_file():
+            return True
+        return (self.systemd_dir / UNIT).is_file() and self.template_source().is_file()
+
+    def ensure_template_unit(self):
+        """Ensure `/etc/systemd/system/proxyforge-singbox@.service` is installed from the bundled template."""
+        if self._systemctl_runner is not None:
+            return False
+        src = self.template_source()
+        if not src.is_file():
+            return False
+        dest = self.systemd_dir / SINGBOX_TEMPLATE_UNIT
+        new_text = src.read_text(encoding='utf-8').replace('\r\n', '\n')
+        try:
+            if dest.is_file() and dest.read_text(encoding='utf-8') == new_text:
+                return False
+        except OSError:
+            pass
+        write_text(dest, new_text, mode=0o644)
+        if os.name == 'posix' and os.geteuid() == 0:
+            os.chown(dest, 0, 0)
+            dest.chmod(0o644)
+        self._systemctl(['daemon-reload'], check=True, timeout=20)
+        return True
+
+    def _systemctl(self, args, *, check=False, timeout=20):
+        if self._systemctl_runner is not None:
+            res = self._systemctl_runner(list(args))
+            if check and getattr(res, 'returncode', 0) != 0:
+                raise ValueError('systemctl ' + ' '.join(args) + ' failed')
+            return res
+        res = subprocess.run(
+            ['/usr/bin/systemctl', *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if check and res.returncode != 0:
+            raise ValueError('systemctl ' + ' '.join(args) + ' failed')
+        return res
+
+    def _unit_name(self, key):
+        if not isinstance(key, str) or not self._KEY_RE.fullmatch(key):
+            raise ValueError('Invalid sing-box instance key')
+        return f'proxyforge-singbox@{key}.service'
+
+    def _unit_active(self, unit):
+        return getattr(self._systemctl(['is-active', '--quiet', unit], timeout=5), 'returncode', 1) == 0
+
+    def active_instances(self):
+        res = self._systemctl(
+            ['list-units', '--type=service', '--state=active', '--no-legend', '--plain', 'proxyforge-singbox@*.service'],
+            timeout=5,
+        )
+        keys = []
+        if getattr(res, 'returncode', 1) == 0:
+            for line in (getattr(res, 'stdout', '') or '').splitlines():
+                token = line.split(None, 1)[0] if line.strip() else ''
+                if token.startswith('proxyforge-singbox@') and token.endswith('.service'):
+                    key = token[len('proxyforge-singbox@'):-len('.service')]
+                    if self._KEY_RE.fullmatch(key):
+                        keys.append(key)
+        return sorted(set(keys))
+
+    def ensure_binary(self, singbox_engine, job_id, guard=lambda: None):
+        """Ensure pinned sing-box binary is staged and linked at `<root>/bin/sing-box`."""
+        current = singbox_engine.pointer('current')
+        if not current:
+            new_rel = 'releases/' + job_id
+            candidate = self.root / new_rel
+            if candidate.exists():
+                shutil.rmtree(candidate)
+            candidate.mkdir(parents=True, exist_ok=True, mode=0o750)
+            try:
+                singbox_engine.downloader(candidate, singbox_engine.arch, guard)
+                write_json(candidate / 'config.json', EMPTY_CONFIG)
+                write_json(candidate / 'release.json', {'version': RELEASE['version']}, 0o644)
+                singbox_engine.backend.check(candidate)
+                sync_directory(candidate)
+                sync_directory(candidate.parent)
+            except BaseException:
+                shutil.rmtree(candidate, ignore_errors=True)
+                raise
+            singbox_engine.set_pointer('current', new_rel)
+            current = new_rel
+
+        bin_dir = self.bin_link.parent
+        bin_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        target = '../current/sing-box'
+        if os.name == 'posix':
+            if os.geteuid() == 0:
+                os.chown(bin_dir, 0, 0)
+            bin_dir.chmod(0o755)
+            tmp = bin_dir / ('.sing-box.' + secrets.token_hex(6))
+            try:
+                os.symlink(target, tmp)
+                os.replace(tmp, self.bin_link)
+            finally:
+                tmp.unlink(missing_ok=True)
+            sync_directory(bin_dir)
+        return self.root / current / 'sing-box', json.loads((self.root / current / 'release.json').read_text(encoding='utf-8'))['version']
+
+    def _chown_instance_path(self, path, mode):
+        if os.name != 'posix':
+            return
+        gid = getattr(self.backend, 'gid', None)
+        if gid is not None and os.geteuid() == 0:
+            os.chown(path, 0, gid)
+        path.chmod(mode)
+
+    def _check_instance_config(self, binary_path, config_path):
+        if self._systemctl_runner is not None and not isinstance(self.backend, SystemBackend):
+            json.loads(Path(config_path).read_text(encoding='utf-8'))
+            return
+        run_kwargs = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'timeout': 20}
+        uid = getattr(self.backend, 'uid', None)
+        gid = getattr(self.backend, 'gid', None)
+        if os.name == 'posix' and uid is not None and gid is not None and os.geteuid() == 0:
+            run_kwargs.update({'user': uid, 'group': gid, 'extra_groups': []})
+        res = subprocess.run([str(binary_path), 'check', '-c', str(config_path)], **run_kwargs)
+        if res.returncode != 0:
+            raise ValueError('Runtime configuration check failed')
+
+    def _wait_instance_healthy(self, unit, config_text):
+        targets = _probe_tcp_targets(SINGBOX_PROFILE, config_text) if self._probe_tcp else []
+        deadline = time.monotonic() + STARTUP_HEALTH_TIMEOUT
+        healthy = 0
+        samples_needed = 1 if self._systemctl_runner is not None else HEALTH_SAMPLES
+        while healthy < samples_needed:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError('Runtime failed health verification')
+            if healthy > 0 or self._systemctl_runner is None:
+                time.sleep(min(HEALTH_POLL_INTERVAL, remaining))
+            ok = self._unit_active(unit)
+            if ok and targets:
+                for host, port in targets:
+                    try:
+                        with socket.create_connection((host, port), timeout=min(1.0, max(0.2, remaining))):
+                            pass
+                    except OSError:
+                        ok = False
+                        break
+            if ok:
+                healthy += 1
+            elif healthy > 0 or time.monotonic() >= deadline:
+                raise ValueError('Runtime failed health verification')
+
+    def _existing_disk_instances(self):
+        if not self.instances_dir.is_dir():
+            return {}
+        found = {}
+        for entry in self.instances_dir.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or not self._KEY_RE.fullmatch(entry.name):
+                continue
+            cfg_file = entry / 'config.json'
+            if cfg_file.is_file():
+                try:
+                    found[entry.name] = cfg_file.read_text(encoding='utf-8')
+                except OSError:
+                    found[entry.name] = ''
+        return found
+
+    def _write_instance_config(self, key, text):
+        self.instances_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        self._chown_instance_path(self.instances_dir, 0o755)
+        inst_dir = self.instances_dir / key
+        inst_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+        self._chown_instance_path(inst_dir, 0o750)
+        cfg_file = inst_dir / 'config.json'
+        write_text(cfg_file, text, mode=0o640)
+        self._chown_instance_path(cfg_file, 0o640)
+        return cfg_file
+
+    def sync(self, desired_configs, singbox_engine, job, guard=lambda: None, *, service_roots=None):
+        """Reconcile desired `{instance_key: config_dict}` without restarting unchanged instances."""
+        receipt = singbox_engine.receipts().get(job['id'])
+        if receipt:
+            if receipt['revision'] != job['deployment_revision']:
+                raise ValueError('Job identity changed')
+            return receipt['result']
+
+        guard()
+        self.ensure_template_unit()
+        binary_path, version = self.ensure_binary(singbox_engine, job['id'], guard=guard)
+
+        # Validate aggregate port allocation across all instances and sibling services first.
+        merged_inbounds = []
+        for cfg in desired_configs.values():
+            merged_inbounds.extend(cfg.get('inbounds') or [])
+        validate_port_allocation(
+            SERVICE_SINGBOX,
+            {'inbounds': merged_inbounds},
+            service_roots=service_roots,
+        )
+
+        desired_texts = {key: json.dumps(cfg) for key, cfg in sorted(desired_configs.items())}
+        existing_disk = self._existing_disk_instances()
+        existing_active = set(self.active_instances())
+        existing_keys = set(existing_disk) | existing_active
+        desired_keys = set(desired_texts)
+
+        to_remove = sorted(existing_keys - desired_keys)
+        to_apply = []
+        untouched = []
+        for key in sorted(desired_keys):
+            unit = self._unit_name(key)
+            if existing_disk.get(key) == desired_texts[key] and (key in existing_active or self._unit_active(unit)):
+                untouched.append(key)
+            else:
+                to_apply.append(key)
+
+        # Pre-check every new/changed instance config BEFORE touching any live unit.
+        if to_apply:
+            self.instances_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+            self._chown_instance_path(self.instances_dir, 0o755)
+            stage_root = self.instances_dir / ('.stage-' + secrets.token_hex(6))
+            stage_root.mkdir(mode=0o750)
+            self._chown_instance_path(stage_root, 0o750)
+            try:
+                for key in to_apply:
+                    staged_file = stage_root / f'{key}.json'
+                    write_text(staged_file, desired_texts[key], mode=0o640)
+                    self._chown_instance_path(staged_file, 0o640)
+                    self._check_instance_config(binary_path, staged_file)
+            finally:
+                shutil.rmtree(stage_root, ignore_errors=True)
+
+        guard()
+
+        # Seamless one-time cutover: stop legacy monolithic proxyforge-singbox.service if active.
+        legacy_was_active = self._unit_active(UNIT)
+        if legacy_was_active:
+            self._systemctl(['disable', '--now', UNIT], check=False, timeout=30)
+
+        removed_backups = {}
+        applied_backups = {}
+        try:
+            # 1. Remove obsolete instances first (frees ports before potential reuse).
+            for key in to_remove:
+                unit = self._unit_name(key)
+                if key in existing_disk:
+                    removed_backups[key] = existing_disk[key]
+                self._systemctl(['disable', '--now', unit], check=False, timeout=20)
+                inst_dir = self.instances_dir / key
+                if inst_dir.exists() and not inst_dir.is_symlink():
+                    shutil.rmtree(inst_dir, ignore_errors=True)
+
+            # 2. Apply ONLY new or modified instances; `untouched` instances stay connected!
+            for key in to_apply:
+                guard()
+                unit = self._unit_name(key)
+                applied_backups[key] = existing_disk.get(key)
+                self._write_instance_config(key, desired_texts[key])
+                self._systemctl(['enable', unit], check=False, timeout=15)
+                self._systemctl(['reset-failed', unit], check=False, timeout=5)
+                self._systemctl(['restart', unit], check=True, timeout=30)
+                self._wait_instance_healthy(unit, desired_texts[key])
+        except Exception:
+            # Roll back ONLY instances touched in this operation; untouched peers stay up.
+            for key, prior in reversed(list(applied_backups.items())):
+                unit = self._unit_name(key)
+                try:
+                    if prior is None:
+                        self._systemctl(['disable', '--now', unit], check=False, timeout=15)
+                        inst_dir = self.instances_dir / key
+                        if inst_dir.exists() and not inst_dir.is_symlink():
+                            shutil.rmtree(inst_dir, ignore_errors=True)
+                    else:
+                        self._write_instance_config(key, prior)
+                        self._systemctl(['restart', unit], check=False, timeout=20)
+                except Exception:
+                    pass
+            for key, prior in removed_backups.items():
+                unit = self._unit_name(key)
+                try:
+                    self._write_instance_config(key, prior)
+                    self._systemctl(['enable', '--now', unit], check=False, timeout=20)
+                except Exception:
+                    pass
+            if legacy_was_active and not self.active_instances():
+                self._systemctl(['enable', '--now', UNIT], check=False, timeout=20)
+            raise
+
+        running = bool(desired_keys) and (len(self.active_instances()) > 0 or bool(untouched) or bool(to_apply))
+        output = {
+            'installed': True,
+            'running': running,
+            'version': version,
+            'status': 'running' if running else 'stopped',
+        }
+        result = {'status': 'success', 'output': output, 'error': None}
+        receipts = singbox_engine.receipts()
+        receipts[job['id']] = {'revision': job['deployment_revision'], 'result': result}
+        for old in list(receipts)[:-64]:
+            del receipts[old]
+        write_json(self.root / 'receipts.json', receipts)
+        return result
+
+    def remove_all(self, singbox_engine, job):
+        """Stop and remove all per-listener instances plus legacy monolithic unit."""
+        existing_keys = set(self._existing_disk_instances()) | set(self.active_instances())
+        for key in sorted(existing_keys):
+            unit = self._unit_name(key)
+            self._systemctl(['disable', '--now', unit], check=False, timeout=20)
+            inst_dir = self.instances_dir / key
+            if inst_dir.exists() and not inst_dir.is_symlink():
+                shutil.rmtree(inst_dir, ignore_errors=True)
+        if self._unit_active(UNIT):
+            self._systemctl(['disable', '--now', UNIT], check=False, timeout=20)
+        current = singbox_engine.pointer('current')
+        version = ''
+        if current:
+            try:
+                version = json.loads((self.root / current / 'release.json').read_text(encoding='utf-8'))['version']
+            except (OSError, ValueError, KeyError):
+                version = ''
+        output = {'installed': bool(current), 'running': False, 'version': version, 'status': 'stopped' if current else 'not_installed'}
+        result = {'status': 'success', 'output': output, 'error': None}
+        receipts = singbox_engine.receipts()
+        receipts[job['id']] = {'revision': job['deployment_revision'], 'result': result}
+        for old in list(receipts)[:-64]:
+            del receipts[old]
+        write_json(self.root / 'receipts.json', receipts)
+        return result
+
+    def has_instances(self):
+        return bool(self._existing_disk_instances() or self.active_instances())
+
+    def control_all(self, action, singbox_engine, job, guard=lambda: None):
+        """Apply singbox.start / singbox.stop / singbox.restart across all per-listener instances."""
+        receipt = singbox_engine.receipts().get(job['id'])
+        if receipt:
+            if receipt['revision'] != job['deployment_revision']:
+                raise ValueError('Job identity changed')
+            return receipt['result']
+        guard()
+        self.ensure_template_unit()
+        disk = self._existing_disk_instances()
+        keys = sorted(set(disk) | set(self.active_instances()))
+        if action == 'singbox.stop':
+            for key in keys:
+                self._systemctl(['stop', self._unit_name(key)], check=False, timeout=20)
+            if self._unit_active(UNIT):
+                self._systemctl(['stop', UNIT], check=False, timeout=20)
+            running = False
+        elif action in ('singbox.start', 'singbox.restart'):
+            verb = 'restart' if action == 'singbox.restart' else 'start'
+            if self._unit_active(UNIT) and disk:
+                self._systemctl(['disable', '--now', UNIT], check=False, timeout=20)
+            for key, text in sorted(disk.items()):
+                guard()
+                unit = self._unit_name(key)
+                self._systemctl(['reset-failed', unit], check=False, timeout=5)
+                self._systemctl([verb, unit], check=True, timeout=30)
+                self._wait_instance_healthy(unit, text)
+            running = bool(disk)
+        else:
+            raise ValueError('Unsupported instance control action')
+        current = singbox_engine.pointer('current')
+        version = ''
+        if current:
+            try:
+                version = json.loads((self.root / current / 'release.json').read_text(encoding='utf-8'))['version']
+            except (OSError, ValueError, KeyError):
+                version = ''
+        output = {
+            'installed': bool(current),
+            'running': running,
+            'version': version,
+            'status': 'running' if running else ('stopped' if current else 'not_installed'),
+        }
+        result = {'status': 'success', 'output': output, 'error': None}
+        receipts = singbox_engine.receipts()
+        receipts[job['id']] = {'revision': job['deployment_revision'], 'result': result}
+        for old in list(receipts)[:-64]:
+            del receipts[old]
+        write_json(self.root / 'receipts.json', receipts)
+        return result
+
 
 class RuntimeCoordinator:
     """Coordinate multiple isolated RuntimeEngine instances with shared port collision guards."""
 
-    def __init__(self, engines, *, acme_manager=None, caddy_manager=None, nft_user_counters=None):
+    def __init__(
+        self,
+        engines,
+        *,
+        acme_manager=None,
+        caddy_manager=None,
+        nft_user_counters=None,
+        singbox_instances=None,
+        gost_api_sync=None,
+    ):
         self.engines = dict(engines)
         self.service_roots = {service: engine.root for service, engine in self.engines.items()}
         for engine in self.engines.values():
@@ -865,6 +1476,19 @@ class RuntimeCoordinator:
         self._acme_manager = acme_manager
         self._caddy_manager = caddy_manager
         self._nft_user_counters = nft_user_counters
+        self._singbox_instances = singbox_instances
+        self._gost_api_sync = gost_api_sync
+
+    def _get_singbox_instances(self):
+        if self._singbox_instances is not None:
+            return self._singbox_instances
+        sb_engine = self.engines.get(SERVICE_SINGBOX)
+        if isinstance(sb_engine, RuntimeEngine) and isinstance(sb_engine.backend, SystemBackend):
+            mgr = SingboxInstanceManager(sb_engine.root, backend=sb_engine.backend)
+            if mgr.enabled():
+                self._singbox_instances = mgr
+                return mgr
+        return None
 
     def _get_nft_user_counters(self):
         if self._nft_user_counters is None:
@@ -928,7 +1552,13 @@ class RuntimeCoordinator:
     def status(self, service=SERVICE_SINGBOX):
         if service not in self.engines:
             raise ValueError('Unsupported managed service')
-        return self.engines[service].status()
+        base = self.engines[service].status()
+        if service == SERVICE_SINGBOX:
+            sb_inst = self._get_singbox_instances()
+            if sb_inst is not None and sb_inst.enabled() and not base.get('running'):
+                if sb_inst.active_instances():
+                    base = {**base, 'running': True, 'status': 'running'}
+        return base
 
     def _prepare_node_tls_and_caddy(self, node_spec, site_id, job_id, guard):
         plan = deployment_tls_plan(node_spec, site_id=site_id)
@@ -953,15 +1583,40 @@ class RuntimeCoordinator:
             if not caddy_enabled:
                 raise ValueError('Caddy runtime service is not enabled')
             caddy_manager = self._get_caddy_manager()
-            loopback_port = self.allocate_port(probe_host=False)
+            existing_sites = caddy_manager.load_sites()
+            existing_site = existing_sites.get(site_id) if isinstance(existing_sites, dict) else None
+            non_caddy_used = collect_active_bindings(self.service_roots, exclude_service=SERVICE_CADDY)
+
+            def _reuse_or_alloc_port(field_name):
+                if isinstance(existing_site, dict):
+                    prev_port = existing_site.get(field_name)
+                    if type(prev_port) is int and 18000 <= prev_port <= 28000:
+                        cand = PortBinding(SERVICE_CADDY, 'tcp', '127.0.0.1', prev_port)
+                        if not any(bindings_conflict(cand, b) for b in non_caddy_used):
+                            return prev_port
+                return self.allocate_port(probe_host=False)
+
             if plan['caddy_role'] in ('loopback_camouflage', 'trojan_fallback'):
+                loopback_port = _reuse_or_alloc_port('listen_port')
                 site = build_caddy_site_for_landing(node_spec, site_id=site_id, listen_port=loopback_port)
-                caddy_manager.upsert_site(site, job_id=job_id, guard=guard)
+                caddy_running = (
+                    SERVICE_CADDY in self.engines
+                    and bool(self.engines[SERVICE_CADDY].status().get('running'))
+                )
+                same_site = (
+                    isinstance(existing_site, dict)
+                    and {k: v for k, v in existing_site.items() if k != 'dns_api_token'}
+                    == {k: v for k, v in site.items() if k != 'dns_api_token'}
+                    and not site.get('dns_api_token')
+                )
+                if not (same_site and caddy_running):
+                    caddy_manager.upsert_site(site, job_id=job_id, guard=guard)
                 overrides['caddy_port'] = loopback_port
                 staged_caddy_site_id = site_id
             elif plan['caddy_role'] == 'frontdoor_ws':
+                loopback_port = _reuse_or_alloc_port('backend_port')
                 site = build_caddy_site_for_landing(node_spec, site_id=site_id, backend_port=loopback_port)
-                sites = caddy_manager.load_sites()
+                sites = dict(existing_sites)
                 sites[site['site_id']] = site
                 caddyfile = caddy_manager.render_all(sites)
                 overrides['backend_port'] = loopback_port
@@ -997,9 +1652,11 @@ class RuntimeCoordinator:
     def _apply_landing_job(self, job, guard):
         from .adoption import adopt_host_service, return_host_service
         singbox_engine = self.engines[SERVICE_SINGBOX]
+        sb_instances = self._get_singbox_instances()
+        use_multi = bool(sb_instances is not None and sb_instances.enabled())
         caddy_job_id = self._derived_caddy_job_id(job['id'])
         if job['type'] == 'landing.remove':
-            result = singbox_engine.apply(job, guard)
+            result = sb_instances.remove_all(singbox_engine, job) if use_multi else singbox_engine.apply(job, guard)
             if SERVICE_CADDY in self.engines or self._caddy_manager is not None:
                 caddy_mgr = self._get_caddy_manager()
                 for sid in list(caddy_mgr.load_sites()):
@@ -1028,19 +1685,22 @@ class RuntimeCoordinator:
                     pass
 
         if spec.get('adopted_only') is True and not (spec.get('adopted_nodes') or []):
-            has_current = bool(getattr(singbox_engine, 'pointer', lambda _k: None)('current'))
-            if has_current:
-                rem_payload = {**job['payload'], 'spec_hash': spec_hash({})}
-                remove_job = {
-                    **job,
-                    'type': 'landing.remove',
-                    'payload': rem_payload,
-                    'deployment': {},
-                    'deployment_revision': revision(job['id'], 'landing.remove', rem_payload),
-                }
-                singbox_result = singbox_engine.apply(remove_job, guard)
+            if use_multi:
+                singbox_result = sb_instances.remove_all(singbox_engine, job)
             else:
-                singbox_result = {'status': 'success', 'output': singbox_engine.status(), 'error': None}
+                has_current = bool(getattr(singbox_engine, 'pointer', lambda _k: None)('current'))
+                if has_current:
+                    rem_payload = {**job['payload'], 'spec_hash': spec_hash({})}
+                    remove_job = {
+                        **job,
+                        'type': 'landing.remove',
+                        'payload': rem_payload,
+                        'deployment': {},
+                        'deployment_revision': revision(job['id'], 'landing.remove', rem_payload),
+                    }
+                    singbox_result = singbox_engine.apply(remove_job, guard)
+                else:
+                    singbox_result = {'status': 'success', 'output': singbox_engine.status(), 'error': None}
             for sk in spec.get('returned_adoptions') or []:
                 try:
                     return_host_service(sk)
@@ -1083,7 +1743,16 @@ class RuntimeCoordinator:
                 overrides['extra_overrides'] = extra_overrides
 
         try:
-            if overrides:
+            if use_multi:
+                desired_instances = split_runtime_configs(spec, **overrides)
+                singbox_result = sb_instances.sync(
+                    desired_instances,
+                    singbox_engine,
+                    job,
+                    guard=guard,
+                    service_roots=self.service_roots,
+                )
+            elif overrides:
                 singbox_result = singbox_engine.apply(job, guard, render_overrides=overrides)
             else:
                 singbox_result = singbox_engine.apply(job, guard)
@@ -1138,6 +1807,53 @@ class RuntimeCoordinator:
         port = allocate_loopback_port(used, start=18000, end=28000, host='127.0.0.1', transport='tcp', probe_host=False)
         return f'127.0.0.1:{port}'
 
+    def _resolve_gost_api_config(self, gost_engine, deployment, metrics_addr):
+        """Return a stable root-only loopback Web API config for hot-reloading go-gost v3."""
+        api_meta_path = gost_engine.root / 'api.json'
+        prospective = render_gost_config(deployment, metrics_addr=metrics_addr)
+        used = collect_active_bindings(self.service_roots, exclude_service=SERVICE_GOST)
+        used.extend(extract_config_bindings(SERVICE_GOST, prospective))
+
+        saved = None
+        if api_meta_path.is_file() and not api_meta_path.is_symlink():
+            try:
+                saved = json.loads(api_meta_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                saved = None
+
+        addr = ''
+        password = ''
+        if isinstance(saved, dict):
+            existing_addr = str(saved.get('addr') or '').strip()
+            existing_pw = str((saved.get('auth') or {}).get('password') or '').strip()
+            host, port = _parse_addr_host_port(existing_addr)
+            if port is not None and host in ('127.0.0.1', '::1') and len(existing_pw) >= 16:
+                candidate_binding = PortBinding(SERVICE_GOST, 'tcp', host, port)
+                if not any(bindings_conflict(candidate_binding, b) for b in used):
+                    addr = existing_addr
+                    password = existing_pw
+
+        if not addr:
+            port = allocate_loopback_port(used, start=18000, end=28000, host='127.0.0.1', transport='tcp', probe_host=False)
+            addr = f'127.0.0.1:{port}'
+        if not password:
+            password = secrets.token_hex(24)
+
+        api_cfg = {'addr': addr, 'auth': {'username': 'pf', 'password': password}}
+        if not isinstance(saved, dict) or saved != api_cfg:
+            write_json(api_meta_path, api_cfg, mode=0o600)
+        return api_cfg
+
+    def _read_gost_metrics_epoch(self, gost_engine):
+        meta_path = gost_engine.root / 'metrics.json'
+        try:
+            data = json.loads(meta_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and data.get('epoch'):
+                return str(data['epoch'])
+        except (OSError, ValueError):
+            pass
+        return ''
+
     def _write_gost_metrics_meta(self, gost_engine, metrics_addr, epoch):
         meta_path = gost_engine.root / 'metrics.json'
         if not metrics_addr:
@@ -1157,7 +1873,30 @@ class RuntimeCoordinator:
             self._write_gost_metrics_meta(gost_engine, '', '')
             return result
         metrics_addr = self._resolve_gost_metrics_addr(gost_engine, job['deployment'])
-        result = gost_engine.apply(job, guard, render_overrides={'metrics_addr': metrics_addr})
+        api_config = self._resolve_gost_api_config(gost_engine, job['deployment'], metrics_addr)
+        render_overrides = {'metrics_addr': metrics_addr, 'api_config': api_config}
+
+        # Attempt zero-downtime incremental hot-reload via go-gost v3 loopback Web API whenever
+        # the running process already exposes the same loopback API + metrics endpoints.
+        current_rel = gost_engine.pointer('current') if hasattr(gost_engine, 'pointer') else None
+        if current_rel and hasattr(gost_engine, 'apply_hot'):
+            try:
+                old_cfg = gost_engine._read_config(current_rel)
+                if (
+                    isinstance(old_cfg, dict)
+                    and old_cfg.get('api') == api_config
+                    and (old_cfg.get('metrics') or {}).get('addr') == metrics_addr
+                ):
+                    sync_fn = self._gost_api_sync or (lambda old_c, new_c: sync_gost_via_api(api_config, old_c, new_c))
+                    result = gost_engine.apply_hot(job, sync_fn, guard, render_overrides=render_overrides)
+                    # Process did NOT restart -> keep existing Prometheus counter epoch intact!
+                    epoch = self._read_gost_metrics_epoch(gost_engine) or job['id'][:12]
+                    self._write_gost_metrics_meta(gost_engine, metrics_addr, epoch)
+                    return result
+            except (HotReloadUnavailable, OSError, ValueError):
+                pass
+
+        result = gost_engine.apply(job, guard, render_overrides=render_overrides)
         self._write_gost_metrics_meta(gost_engine, metrics_addr, job['id'][:12])
         return result
 
@@ -1174,6 +1913,10 @@ class RuntimeCoordinator:
         service = job_service(job['type'])
         if service not in self.engines:
             raise ValueError('Managed runtime service is not enabled')
+        if job['type'] in ('singbox.start', 'singbox.stop', 'singbox.restart'):
+            sb_instances = self._get_singbox_instances()
+            if sb_instances is not None and sb_instances.enabled() and sb_instances.has_instances():
+                return sb_instances.control_all(job['type'], self.engines[SERVICE_SINGBOX], job, guard=guard)
         return self.engines[service].apply(job, guard)
 
     def allocate_port(self, *, start=18000, end=28000, host='127.0.0.1', transport='tcp', probe_host=True):
