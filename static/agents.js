@@ -770,7 +770,7 @@ async function showAgentDeployment(agent, initialNodeId = null) {
         '</div>' +
         '<details id="deployment-outbound-details"><summary>出站策略与多跳落地</summary>' +
         '<div class="form-grid" style="margin-top:10px;">' +
-        '<div class="form-group"><label for="deployment-outbound-strategy">出站 IP 协议栈</label><select id="deployment-outbound-strategy">' +
+        '<div class="form-group"><label id="deployment-outbound-strategy-label" for="deployment-outbound-strategy">本机出站 IP 协议栈</label><select id="deployment-outbound-strategy">' +
         '<option value="prefer_ipv4">双栈 IPv4 优先 (prefer_ipv4)</option>' +
         '<option value="prefer_ipv6">双栈 IPv6 优先 (prefer_ipv6)</option>' +
         '<option value="ipv4_only">仅 IPv4 (ipv4_only)</option>' +
@@ -1147,6 +1147,12 @@ async function showAgentDeployment(agent, initialNodeId = null) {
         }
 
         const outMode = outModeEl.value || 'direct';
+        const outStrategyLabel = document.getElementById('deployment-outbound-strategy-label');
+        if (outStrategyLabel) {
+            outStrategyLabel.textContent = outMode === 'direct'
+                ? '本机出站 IP 协议栈'
+                : (outMode === 'chain' ? '连接首跳 IP 协议栈' : '连接下一跳 IP 协议栈');
+        }
         document.getElementById('deployment-outbound-proxy-fields').hidden = !(outMode === 'socks5' || outMode === 'ss');
         document.getElementById('deployment-outbound-chain-fields').hidden = outMode !== 'chain';
         document.getElementById('deployment-out-user-wrap').hidden = outMode !== 'socks5';

@@ -402,6 +402,20 @@ test('Phase 11.2: deployment modal exposes uTLS client-fingerprint selector for 
     for (const fn of (listeners.get('deployment-protocol:change') || [])) fn();
 
     assert.equal(h.nodes.get('deployment-reality-ext-fields').hidden, false, 'Trojan must show uTLS fingerprint selector');
+    // Outbound IP strategy label reflects whether the strategy targets direct exit or proxy next hop
+    const strategyLabel = h.nodes.get('deployment-outbound-strategy-label');
+    const outModeEl = h.nodes.get('deployment-outbound-mode');
+    assert.equal(strategyLabel.textContent, '本机出站 IP 协议栈');
+    outModeEl.value = 'chain';
+    outModeEl.onchange();
+    assert.equal(strategyLabel.textContent, '连接首跳 IP 协议栈');
+    outModeEl.value = 'ss';
+    outModeEl.onchange();
+    assert.equal(strategyLabel.textContent, '连接下一跳 IP 协议栈');
+    outModeEl.value = 'direct';
+    outModeEl.onchange();
+    assert.equal(strategyLabel.textContent, '本机出站 IP 协议栈');
+
     h.nodes.get('deployment-name').value = 'HK-Trojan';
     h.nodes.get('deployment-server').value = 'hk.example.com';
     h.nodes.get('deployment-port').value = '8443';
