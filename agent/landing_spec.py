@@ -1,6 +1,7 @@
 """Unified landing protocol specs (SS2022, Reality, Trojan, AnyTLS, VLESS-WS, Hysteria2)."""
 import base64
 import binascii
+import ipaddress
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -1067,12 +1068,31 @@ def _render_single_inbound(spec, *, tag='managed-landing', site_id='landing', ce
 # Always set prefer_go=True so sing-box reads /etc/resolv.conf directly via Go's resolver
 # instead of failing on D-Bus org.freedesktop.resolve1 on servers without systemd-resolved.
 _LOCAL_DNS_SERVER = {'type': 'local', 'tag': 'local', 'prefer_go': True}
+DDNS_REWRITE_TTL = 60
+
+
+def _is_ip_literal(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        ipaddress.ip_address(value.strip('[]'))
+        return True
+    except ValueError:
+        return False
 
 
 def _apply_domain_resolver(out, strategy):
+    server = out.get('server', '')
+    is_domain_outbound = bool(server) and not _is_ip_literal(server)
     if strategy:
         # sing-box 1.14+ removed outbound.domain_strategy in favor of domain_resolver.
-        out['domain_resolver'] = {'server': 'local', 'strategy': strategy}
+        resolver = {'server': 'local', 'strategy': strategy}
+        if is_domain_outbound:
+            resolver['rewrite_ttl'] = DDNS_REWRITE_TTL
+        out['domain_resolver'] = resolver
+    elif is_domain_outbound:
+        # Cap sing-box DNS cache TTL on DDNS/domain proxy hops to speed up dynamic IP failover.
+        out['domain_resolver'] = {'server': 'local', 'rewrite_ttl': DDNS_REWRITE_TTL}
 
 
 def _build_node_outbound(node_spec, tag, *, routing_mark=0):

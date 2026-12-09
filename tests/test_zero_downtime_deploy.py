@@ -305,6 +305,84 @@ class SplitRuntimeConfigsTest(unittest.TestCase):
         })
         self.assertEqual(proj_default['client-fingerprint'], 'chrome')
 
+    def test_domain_proxy_outbound_sets_rewrite_ttl_while_ip_and_direct_do_not(self):
+        primary = {
+            **_ss_node('d1', 12201, extra={'outbound_strategy': 'prefer_ipv4'}),
+            'extra_nodes': [
+                _ss_node(
+                    'd2',
+                    12202,
+                    outbound_mode='ss',
+                    extra={
+                        'outbound_server': '198.51.100.20',
+                        'outbound_port': 50001,
+                        'outbound_method': '2022-blake3-aes-128-gcm',
+                        'outbound_password': base64.b64encode(b'0123456789abcdef').decode(),
+                        'outbound_strategy': 'prefer_ipv4',
+                    },
+                ),
+                _ss_node(
+                    'd3',
+                    12204,
+                    outbound_mode='ss',
+                    extra={
+                        'outbound_server': 'ddns-a.example.com',
+                        'outbound_port': 52535,
+                        'outbound_method': '2022-blake3-aes-128-gcm',
+                        'outbound_password': base64.b64encode(b'abcdef0123456789').decode(),
+                        'outbound_strategy': 'prefer_ipv4',
+                    },
+                ),
+                _ss_node(
+                    'd4',
+                    12205,
+                    outbound_mode='ss',
+                    extra={
+                        'outbound_server': 'ddns-b.example.com',
+                        'outbound_port': 47303,
+                        'outbound_method': '2022-blake3-aes-128-gcm',
+                        'outbound_password': base64.b64encode(b'fedcba9876543210').decode(),
+                    },
+                ),
+                _ss_node(
+                    'd5',
+                    12206,
+                    outbound_mode='chain',
+                    extra={
+                        'outbound_strategy': 'prefer_ipv6',
+                        'outbound_hops': [
+                            {'kind': 'socks5', 'server': 'hop1.example.com', 'port': 1080},
+                            {'kind': 'ss', 'server': 'hop2.example.com', 'port': 8388, 'method': 'aes-256-gcm'},
+                        ],
+                        'resolved_outbound_hops': [
+                            {'type': 'socks5', 'server': 'hop1.example.com', 'port': 1080},
+                            {'type': 'ss', 'server': 'hop2.example.com', 'port': 8388, 'method': 'aes-256-gcm', 'password': 'pw2'},
+                        ],
+                    },
+                ),
+            ],
+        }
+        parts = landing_spec.split_runtime_configs(primary)
+        # Direct outbound keeps strategy without rewrite_ttl
+        outs1 = {o['tag']: o for o in parts['shadowsocks-12201']['outbounds']}
+        out1 = outs1.get('out-primary') or outs1['direct']
+        self.assertEqual(out1['domain_resolver'], {'server': 'local', 'strategy': 'prefer_ipv4'})
+        # Static IP proxy outbound keeps strategy without rewrite_ttl
+        out2 = {o['tag']: o for o in parts['shadowsocks-12202']['outbounds']}['out-node-d2']
+        self.assertEqual(out2['domain_resolver'], {'server': 'local', 'strategy': 'prefer_ipv4'})
+        # Domain proxy outbound WITH strategy adds rewrite_ttl=60
+        out3 = {o['tag']: o for o in parts['shadowsocks-12204']['outbounds']}['out-node-d3']
+        self.assertEqual(out3['domain_resolver'], {'server': 'local', 'strategy': 'prefer_ipv4', 'rewrite_ttl': 60})
+        self.assertIn('dns', parts['shadowsocks-12204'])
+        # Domain proxy outbound WITHOUT strategy still gets rewrite_ttl=60 + local dns
+        out4 = {o['tag']: o for o in parts['shadowsocks-12205']['outbounds']}['out-node-d4']
+        self.assertEqual(out4['domain_resolver'], {'server': 'local', 'rewrite_ttl': 60})
+        self.assertIn('dns', parts['shadowsocks-12205'])
+        # Chain hop 1 (direct dialed domain) gets rewrite_ttl=60; hop 2 (detour) stays clean
+        outs5 = {o['tag']: o for o in parts['shadowsocks-12206']['outbounds']}
+        self.assertEqual(outs5['out-node-d5-h1']['domain_resolver'], {'server': 'local', 'strategy': 'prefer_ipv6', 'rewrite_ttl': 60})
+        self.assertNotIn('domain_resolver', outs5['out-node-d5-h2'])
+
 
 class SingboxInstanceManagerTest(unittest.TestCase):
     def test_add_edit_remove_never_restarts_unchanged_peers_and_cuts_over_legacy(self):
