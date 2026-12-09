@@ -33,11 +33,11 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
-            requirements-dev.txt
+            requirements/dev.txt
 
       - name: Install dependencies
         run: |
-          python -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-dev.txt
+          python -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements/dev.txt
           python -m pip check
 
       - name: Check repository privacy boundaries
@@ -104,12 +104,12 @@ jobs:
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
         run: |
           python -m venv .local/lock-tools
-          .local/lock-tools/bin/python -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-lock.txt
+          .local/lock-tools/bin/python -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements/lock.txt
       - name: Regenerate locks and reject drift
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
         run: |
           python scripts/lock_dependencies.py --uv .local/lock-tools/bin/uv
-          git diff --exit-code -- requirements.txt requirements-dev.txt requirements-legacy.txt requirements-lock.txt
+          git diff --exit-code -- requirements.txt requirements/dev.txt requirements/lock.txt
 
   agent-python:
     name: Agent standard library / Python ${{ matrix.python-version }}
@@ -188,7 +188,7 @@ jobs:
           python-version: "3.12"
       - name: Install locked Controller test dependencies
         run: |
-          python -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-dev.txt
+          python -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements/dev.txt
       - name: Install from console command and verify real HTTPS heartbeat
         # Dedicated disposable VM; never run this on a deployed Agent host.
         run: >-

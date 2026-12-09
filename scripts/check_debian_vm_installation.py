@@ -195,7 +195,7 @@ def prepare_guest(ssh, *, budget=900):
         ('locked-wheels',
          'sudo /opt/controller-test/bin/python -m pip --isolated install '
          '--index-url https://pypi.org/simple --require-hashes --only-binary=:all: '
-         '-r source/requirements-dev.txt && sudo /opt/controller-test/bin/python -m pip check'),
+         '-r source/requirements/dev.txt && sudo /opt/controller-test/bin/python -m pip check'),
     )
     started = time.monotonic()
     deadline = started + budget

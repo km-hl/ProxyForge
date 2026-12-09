@@ -45,7 +45,12 @@ class RuntimeReadinessTests(unittest.TestCase):
         self.backend.matches = matches
         self.backend.activate(self.release)
         self.assertEqual([time for time, _ in observations], [0, 0.5, 1, 1.5, 2])
-        self.assertTrue(all(options == {'deadline': 20} for _, options in observations[1:]))
+        self.assertTrue(
+            all(
+                options == {'deadline': 20, 'allow_hot_sibling': False}
+                for _, options in observations[1:]
+            )
+        )
         self.assert_one_restart()
 
     def test_existing_exact_release_is_unchanged(self):
@@ -91,7 +96,7 @@ class RuntimeReadinessTests(unittest.TestCase):
 
     def test_late_positive_probe_cannot_commit_after_deadline(self):
         def matches(release, **options):
-            if not options:
+            if 'deadline' not in options:
                 return False
             self.clock.now = 20.1
             return True

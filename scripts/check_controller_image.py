@@ -1,4 +1,4 @@
-"""Controller 镜像启动与 Python 跨版本冷恢复演练。"""
+"""Controller 镜像启动与非 root 权限迁移/冷恢复演练。"""
 import argparse
 import hashlib
 import json
@@ -20,8 +20,6 @@ SUBSCRIPTION = 'synthetic-runtime-subscription-token'
 MANIFEST = '.runtime-test.json'
 TEMPLATE = 'proxy-groups: []\nrules: ["MATCH,DIRECT"]\n'
 METADATA = {'instance_id': 'a' * 32, 'protocol_version': 1}
-LEGACY_IMAGE = ('python:3.9.25-slim-bookworm@sha256:'
-                'a02e9c5406c416c504d6c9a1a306ff4080c3173f1008d192f953bd20382a2d5c')
 
 
 def require(condition, message):
@@ -231,11 +229,7 @@ def docker_rehearsal():
         base = dockerfile.splitlines()[0]
         require(base.startswith('FROM python:3.12.') and '@sha256:' in base,
                 'Update migration fixture when production runtime changes')
-        # Same application/schema, old interpreter with a compatible dependency lock.
-        dockerfile = dockerfile.replace(base, 'FROM ' + LEGACY_IMAGE, 1)
-        require('COPY requirements.txt .' in dockerfile, 'Update legacy lock COPY rule')
-        dockerfile = dockerfile.replace('COPY requirements.txt .',
-                                        'COPY requirements-legacy.txt ./requirements.txt', 1)
+        # Same Python 3.12 runtime and production lock, running as legacy UID 0:0 without entrypoint.
         dockerfile = dockerfile.replace('USER 10001:10001', 'USER 0:0')
         dockerfile = dockerfile.replace('ENTRYPOINT ["python", "scripts/container_entrypoint.py"]', '')
         docker('build', '--pull', '-t', legacy, '-f', '-', '.', input=dockerfile, text=True)

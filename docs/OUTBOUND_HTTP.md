@@ -37,7 +37,7 @@ Docker Compose 的现有 `./data:/app/data` 挂载下，先将经过核验的 PE
 
 URL 和连接对象的主机名始终保留原域名；Host 从规范化 URL 的 authority 生成（包含显式端口、排除用户身份），覆盖调用者传入的 Host。HTTPS 继续由 urllib3 使用原域名发送 SNI、验证证书链和主机名。证书仅匹配连接 IP、但不匹配 URL 域名时仍拒绝。参考 [Requests 适配器实现](https://requests.readthedocs.io/en/latest/_modules/requests/adapters/)和 [urllib3 的 SNI/主机名说明](https://urllib3.readthedocs.io/en/stable/advanced-usage.html#custom-sni-hostname)。
 
-响应退出时关闭该跳连接池；相同域名的重定向也必须重新解析、验证和连接，不共享上一跳或另一调用的 TCP 连接。适配器拒绝 URL 被改写或启用代理。没有全局 DNS/连接池 monkeypatch，也没有关闭证书验证的路径。直接依赖约束写入 `requirements.in`，精确版本和哈希仍由[依赖锁](DEPENDENCIES.md)管理；Requests/urllib3 升级必须通过真实 TCP/TLS 回归。
+响应退出时关闭该跳连接池；相同域名的重定向也必须重新解析、验证和连接，不共享上一跳或另一调用的 TCP 连接。适配器拒绝 URL 被改写或启用代理。没有全局 DNS/连接池 monkeypatch，也没有关闭证书验证的路径。直接依赖约束写入 `requirements/base.in`，精确版本和哈希仍由[依赖锁](DEPENDENCIES.md)管理；Requests/urllib3 升级必须通过真实 TCP/TLS 回归。
 
 ## 跳转、响应与关闭
 

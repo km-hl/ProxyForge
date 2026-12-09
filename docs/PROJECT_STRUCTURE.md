@@ -18,9 +18,10 @@ ProxyForge/
 ├── scripts/                   # CI 校验、依赖锁定、容器迁移与固定包工具
 ├── tests/                     # Python 单元/集成测试、Node.js 前端测试与 Mihomo 兼容样例
 ├── docs/                      # 部署、安全、导出与架构文档
+├── requirements/              # 依赖输入（base/dev/lock.in）与开发/工具锁文件
 ├── data/                      # 运行数据目录（Git / Docker 忽略）
-├── Dockerfile / docker-compose.yml / proxyforge.service
-└── requirements*.in / requirements*.txt
+├── Dockerfile / docker-compose.yml
+└── requirements.txt           # Controller 生产哈希锁文件
 ```
 
 根目录中 `MEMORY.md`、`PLAN.md`、`TODO.md`、`AGENTS.md` 与 `.env` 仅限本机使用，已被 `.gitignore`、`.dockerignore` 与隐私脚本禁止提交或打包。

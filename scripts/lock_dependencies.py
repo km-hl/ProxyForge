@@ -7,8 +7,11 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 UV_VERSION = '0.11.19'
-LOCKS = [('requirements', '3.12'), ('requirements-dev', '3.12'),
-         ('requirements-legacy', '3.9'), ('requirements-lock', '3.12')]
+LOCKS = [
+    ('requirements/base.in', 'requirements.txt', '3.12'),
+    ('requirements/dev.in', 'requirements/dev.txt', '3.12'),
+    ('requirements/lock.in', 'requirements/lock.txt', '3.12'),
+]
 
 
 def main():
@@ -24,16 +27,16 @@ def main():
            if not key.upper().startswith(('UV_', 'PIP_'))}
     env['UV_NO_CONFIG'] = '1'
     env['UV_CACHE_DIR'] = str(ROOT / '.local' / 'uv-cache')
-    for name, python in LOCKS:
+    for source, target, python in LOCKS:
         subprocess.run([
-            args.uv, 'pip', 'compile', name + '.in', '--output-file', name + '.txt',
+            args.uv, 'pip', 'compile', source, '--output-file', target,
             '--universal', '--python-version', python, '--no-python-downloads',
             '--generate-hashes', '--only-binary', ':all:', '--no-emit-index-url',
             '--default-index', 'https://pypi.org/simple',
             '--custom-compile-command', 'python scripts/lock_dependencies.py',
             *(['--upgrade'] if args.upgrade else []),
         ], cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)
-        print('Generated ' + name + '.txt', flush=True)
+        print('Generated ' + target, flush=True)
 
 
 if __name__ == '__main__':

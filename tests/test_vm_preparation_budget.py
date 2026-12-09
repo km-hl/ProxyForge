@@ -31,7 +31,7 @@ class VMPreparationBudgetTests(unittest.TestCase):
         self.assertIn('python3-venv ca-certificates sudo', calls[0][0][-1])
         self.assertIn('sudo python3 -m venv', calls[1][0][-1])
         self.assertIn('--require-hashes --only-binary=:all:', calls[2][0][-1])
-        self.assertIn('requirements-dev.txt', calls[2][0][-1])
+        self.assertIn('requirements/dev.txt', calls[2][0][-1])
         self.assertIn('pip check', calls[2][0][-1])
         self.assertTrue(all(args[:-1] == self.ssh and options['check'] for args, options in calls))
         for name in ('system-packages', 'controller-venv', 'locked-wheels'):

@@ -35,7 +35,7 @@ def main():
             venv.EnvBuilder(with_pip=True).create(env)
             python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
             states = []
-            for lock in ('requirements.txt', 'requirements-dev.txt'):
+            for lock in ('requirements.txt', 'requirements/dev.txt'):
                 run(python, '-m', 'pip', '--isolated', 'install', '--quiet',
                     '--disable-pip-version-check', '--index-url', 'https://pypi.org/simple',
                     '--require-hashes', '--only-binary=:all:', '-r', str(ROOT / lock))
