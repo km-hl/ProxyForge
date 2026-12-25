@@ -21,9 +21,10 @@ _slots = threading.BoundedSemaphore(4)
 
 def load_rule_resource(kind, value, providers, revision=None, no_resolve=False):
     if kind in {'geosite', 'geoip'}:
-        if not re.fullmatch(r'[a-z0-9][a-z0-9_@!.\-]{0,127}', value) or '..' in value:
+        normalized = str(value or '').lower()
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_@!.\-]{0,127}', normalized) or '..' in normalized:
             raise ConfigValidationError(['Egern 地理规则类别无效'])
-        category = 'private' if kind == 'geoip' and value == 'lan' else value
+        category = 'private' if kind == 'geoip' and normalized == 'lan' else normalized
         url = f'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/{kind}/{category}.yaml'
         behavior, file_format = ('domain' if kind == 'geosite' else 'ipcidr'), 'yaml'
     elif kind == 'provider':

@@ -15,6 +15,9 @@ RULE_TYPES = {
     'IP-CIDR': 'ip_cidr', 'IP-CIDR6': 'ip_cidr6', 'IP-ASN': 'asn',
     'DST-PORT': 'dest_port', 'NETWORK': 'protocol', 'GEOIP': 'geoip',
 }
+CLIENT_ONLY_RULE_TYPES = {
+    'PROCESS-NAME', 'PROCESS-NAME-REGEX', 'PROCESS-PATH', 'PROCESS-PATH-REGEX',
+}
 GROUP_TYPES = {'select': 'select', 'url-test': 'auto_test', 'fallback': 'fallback',
                'load-balance': 'load_balance', 'smart': 'smart'}
 PROXY_TYPES = {'ss': 'shadowsocks', 'socks5': 'socks5', 'http': 'http', 'trojan': 'trojan',
@@ -202,7 +205,8 @@ def rule_condition(parts, *, ruleset=None, depth=0):
     if kind in {'GEOSITE', 'RULE-SET'} or (kind == 'GEOIP' and not re.fullmatch('[A-Za-z]{2}', parts[1])):
         if ruleset is None:
             raise ValueError('nested remote rule set')
-        return {'rule_set': {'match': ruleset(kind, parts[1], 'no-resolve' in parts[2:]), 'update_interval': 86400}}
+        operand = parts[1] if kind == 'RULE-SET' else parts[1].lower()
+        return {'rule_set': {'match': ruleset(kind, operand, 'no-resolve' in parts[2:]), 'update_interval': 86400}}
     if kind not in RULE_TYPES:
         raise ValueError('unsupported rule type')
     match = parts[1]
@@ -287,6 +291,12 @@ def build_egern_config(config, provider_nodes, base_url, token):
             policy = parts[target_index]
             if any(option != 'no-resolve' for option in parts[target_index + 1:]):
                 raise ValueError('unsupported rule option')
+            if kind in CLIENT_ONLY_RULE_TYPES:
+                if not parts[1] or parts[target_index + 1:]:
+                    raise ValueError('invalid process rule')
+                if policy not in all_names and policy != 'REJECT-DROP':
+                    raise ValueError('unknown policy')
+                continue
             policy = 'REJECT' if policy in omitted or policy == 'REJECT-DROP' else policy
             condition = {'default': {}} if kind == 'MATCH' else rule_condition(
                 parts[:target_index] + parts[target_index + 1:], ruleset=ruleset)

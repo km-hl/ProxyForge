@@ -124,10 +124,32 @@ class EgernExportTests(unittest.TestCase):
         self.assertEqual(params['token'], ['test&token'])
         self.assertEqual(params['revision'], [provider_revision(config['rule-providers']['Example'])])
         self.assertEqual(output['rules'][5]['and']['match'][1]['protocol']['match'], 'udp')
-        for invalid in ('PROCESS-NAME,secret-canary,Proxy', 'DOMAIN,example.com,Proxy,unsupported'):
+        for invalid in ('UID,secret-canary,Proxy', 'DOMAIN,example.com,Proxy,unsupported',
+                        'PROCESS-NAME,secret-canary,MissingGroup', 'PROCESS-NAME,,Proxy',
+                        'PROCESS-NAME,secret-canary,Proxy,no-resolve',
+                        'AND,((PROCESS-NAME,secret-canary),(DOMAIN,a.example)),Proxy'):
             with self.assertRaises(ConfigValidationError) as error:
                 build_egern_config(self.config([node()], [invalid]), {}, 'https://example.com', 'test-token')
             self.assertNotIn('secret-canary', str(error.exception))
+
+    def test_process_name_rules_are_skipped_and_geoip_private_is_lowercased(self):
+        rules = [
+            'GEOIP,PRIVATE,DIRECT,no-resolve',
+            'PROCESS-NAME,com.google.android.apps.antigravity,Proxy',
+            'PROCESS-NAME,com.android.vending,Proxy',
+            'AND,((NETWORK,UDP),(DST-PORT,443),(OR,((DOMAIN-SUFFIX,google.com),(DOMAIN-SUFFIX,xn--ngstr-cn-8za9o.com)))),REJECT',
+            'DOMAIN-SUFFIX,antigravity.google,Proxy',
+            'MATCH,Proxy',
+        ]
+        output, skipped = build_egern_config(self.config([node()], rules), {}, 'https://example.com', 'test-token')
+        self.assertEqual(skipped, 0)
+        self.assertEqual([next(iter(r)) for r in output['rules']],
+                         ['rule_set', 'and', 'domain_suffix', 'default'])
+        params = parse_qs(urlsplit(output['rules'][0]['rule_set']['match']).query)
+        self.assertEqual(params['value'], ['private'])
+        self.assertEqual(params['no_resolve'], ['true'])
+        self.assertEqual(output['rules'][1]['and']['policy'], 'REJECT')
+        self.assertEqual(output['rules'][2]['domain_suffix']['match'], 'antigravity.google')
 
     def test_rule_set_domain_cidr_and_classical_conversion(self):
         domain = convert_rule_set('payload: ["+.example.com", "*.example.net", "exact.example"]', 'domain')
@@ -194,6 +216,9 @@ class EgernResourceTests(unittest.TestCase):
             self.assertTrue(get.call_args.args[0].endswith('/geoip/private.yaml'))
             self.assertEqual(result['ip_cidr_set'], ['10.0.0.0/8'])
             self.assertTrue(result['no_resolve'])
+            upper = yaml.safe_load(resources.load_rule_resource('geoip', 'PRIVATE', {}, no_resolve=True))
+            self.assertEqual(upper['ip_cidr_set'], ['10.0.0.0/8'])
+            self.assertEqual(get.call_count, 1)
 
 
 class EgernApiTests(unittest.TestCase):
