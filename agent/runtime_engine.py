@@ -1238,6 +1238,65 @@ class SingboxInstanceManager:
                     found[entry.name] = ''
         return found
 
+    @staticmethod
+    def _extract_cert_paths(config_text):
+        try:
+            cfg = json.loads(config_text)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(cfg, dict):
+            return []
+        paths = []
+        for inbound in cfg.get('inbounds') or []:
+            if not isinstance(inbound, dict):
+                continue
+            tls = inbound.get('tls')
+            if not isinstance(tls, dict):
+                continue
+            for field in ('certificate_path', 'key_path'):
+                raw = str(tls.get(field) or '').strip()
+                if raw and raw not in paths:
+                    paths.append(raw)
+        return sorted(paths)
+
+    @classmethod
+    def _cert_fingerprint(cls, config_text):
+        cert_paths = cls._extract_cert_paths(config_text)
+        if not cert_paths:
+            return ''
+        digest = hashlib.sha256()
+        for raw in cert_paths:
+            digest.update(raw.encode('utf-8'))
+            digest.update(b'\x00')
+            p = Path(raw)
+            try:
+                if p.is_file() and not p.is_symlink():
+                    digest.update(hashlib.sha256(p.read_bytes()).digest())
+                else:
+                    digest.update(b'<missing>')
+            except OSError:
+                digest.update(b'<unreadable>')
+            digest.update(b'\n')
+        return digest.hexdigest()
+
+    def _read_cert_fingerprint_stamp(self, key):
+        stamp = self.instances_dir / key / 'cert.sha256'
+        if not stamp.is_file() or stamp.is_symlink():
+            return None
+        try:
+            return stamp.read_text(encoding='utf-8').strip()
+        except OSError:
+            return None
+
+    def _write_cert_fingerprint_stamp(self, key, fingerprint):
+        inst_dir = self.instances_dir / key
+        stamp = inst_dir / 'cert.sha256'
+        if not fingerprint:
+            stamp.unlink(missing_ok=True)
+            return
+        if inst_dir.is_dir() and not inst_dir.is_symlink():
+            write_text(stamp, fingerprint + '\n', mode=0o600)
+
     def _write_instance_config(self, key, text):
         self.instances_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
         self._chown_instance_path(self.instances_dir, 0o755)
@@ -1247,7 +1306,27 @@ class SingboxInstanceManager:
         cfg_file = inst_dir / 'config.json'
         write_text(cfg_file, text, mode=0o640)
         self._chown_instance_path(cfg_file, 0o640)
+        self._write_cert_fingerprint_stamp(key, self._cert_fingerprint(text))
         return cfg_file
+
+    def restart_instances_referencing_paths(self, cert_paths):
+        """Restart only active/existing sing-box instances referencing any path in `cert_paths`."""
+        targets = {str(Path(p)) for p in (cert_paths or ()) if p}
+        if not targets:
+            return []
+        disk = self._existing_disk_instances()
+        restarted = []
+        for key, text in sorted(disk.items()):
+            referenced = {str(Path(p)) for p in self._extract_cert_paths(text)}
+            if not (referenced & targets):
+                continue
+            unit = self._unit_name(key)
+            self._systemctl(['reset-failed', unit], check=False, timeout=5)
+            self._systemctl(['restart', unit], check=True, timeout=30)
+            self._wait_instance_healthy(unit, text)
+            self._write_cert_fingerprint_stamp(key, self._cert_fingerprint(text))
+            restarted.append(key)
+        return restarted
 
     def sync(self, desired_configs, singbox_engine, job, guard=lambda: None, *, service_roots=None):
         """Reconcile desired `{instance_key: config_dict}` without restarting unchanged instances."""
@@ -1282,7 +1361,13 @@ class SingboxInstanceManager:
         untouched = []
         for key in sorted(desired_keys):
             unit = self._unit_name(key)
-            if existing_disk.get(key) == desired_texts[key] and (key in existing_active or self._unit_active(unit)):
+            same_config = existing_disk.get(key) == desired_texts[key]
+            cur_cert_fp = self._cert_fingerprint(desired_texts[key])
+            saved_cert_fp = self._read_cert_fingerprint_stamp(key) if same_config else None
+            cert_changed = bool(cur_cert_fp and saved_cert_fp is not None and saved_cert_fp != cur_cert_fp)
+            if same_config and not cert_changed and (key in existing_active or self._unit_active(unit)):
+                if cur_cert_fp and saved_cert_fp is None:
+                    self._write_cert_fingerprint_stamp(key, cur_cert_fp)
                 untouched.append(key)
             else:
                 to_apply.append(key)
@@ -1548,6 +1633,154 @@ class RuntimeCoordinator:
     def recover(self):
         for engine in self.engines.values():
             engine.recover()
+        try:
+            self._get_nft_user_counters().ensure_restored()
+        except Exception:
+            pass
+        self.refresh_certificate_summary()
+
+    def cert_summary_path(self):
+        sb_root = self.service_roots.get(SERVICE_SINGBOX)
+        if sb_root is None:
+            return None
+        return Path(sb_root) / 'certificates.json'
+
+    def _active_acme_cert_names(self):
+        """Discover ACME cert names currently referenced by active sing-box instances or Caddy sites."""
+        active = set()
+        sb_root = self.service_roots.get(SERVICE_SINGBOX)
+        if sb_root is not None:
+            certs_base = (Path(sb_root) / 'certs').resolve()
+            config_texts = []
+            instances_dir = Path(sb_root) / 'instances'
+            if instances_dir.is_dir():
+                for entry in sorted(instances_dir.iterdir()):
+                    if entry.is_symlink() or not entry.is_dir() or entry.name.startswith('.'):
+                        continue
+                    cfg_file = entry / SINGBOX_PROFILE.config_filename
+                    if cfg_file.is_file() and not cfg_file.is_symlink():
+                        try:
+                            config_texts.append(cfg_file.read_text(encoding='utf-8'))
+                        except OSError:
+                            continue
+            if not config_texts:
+                cur_cfg = Path(sb_root) / 'current' / SINGBOX_PROFILE.config_filename
+                if cur_cfg.is_file():
+                    try:
+                        config_texts.append(cur_cfg.read_text(encoding='utf-8'))
+                    except OSError:
+                        pass
+            for text in config_texts:
+                for raw_path in SingboxInstanceManager._extract_cert_paths(text):
+                    try:
+                        resolved = Path(raw_path).resolve()
+                        if resolved.parent.parent == certs_base and resolved.name in ('fullchain.pem', 'privkey.pem'):
+                            active.add(resolved.parent.name)
+                    except OSError:
+                        continue
+        if SERVICE_CADDY in self.engines or self._caddy_manager is not None:
+            try:
+                caddy_mgr = self._get_caddy_manager()
+                if caddy_mgr._sites_path().is_file():
+                    for site_id, site in caddy_mgr.load_sites().items():
+                        if site.get('tls_mode') in ('acme_http', 'acme_dns'):
+                            active.add('caddy-' + site_id)
+            except Exception:
+                pass
+        return active
+
+    def refresh_certificate_summary(self):
+        try:
+            summary_path = self.cert_summary_path()
+            if summary_path is None:
+                return []
+            acme = self._get_acme_manager()
+            managed_dir = acme.state_dir / 'managed'
+            if not managed_dir.is_dir() and not summary_path.exists():
+                return []
+            active = self._active_acme_cert_names()
+            return acme.write_certificates_summary(
+                summary_path,
+                active_cert_names=active,
+            )
+        except Exception:
+            return []
+
+    def check_due_certificates(self, *, now=None):
+        active = self._active_acme_cert_names()
+        acme = self._get_acme_manager()
+        check = acme.check_due_certificates(active_cert_names=active, now=now)
+        self.refresh_certificate_summary()
+        return {
+            'due_count': check['due_count'],
+            'due': check['due'],
+            'cooldown': check['cooldown'],
+        }
+
+    def renew_due_certificates(self, *, force=False, now=None):
+        active = self._active_acme_cert_names()
+        acme = self._get_acme_manager()
+        results = acme.renew_due_certificates(active_cert_names=active, force=force, now=now)
+        renewed_names = []
+        failed_names = []
+        caddy_changed = False
+        singbox_changed_paths = []
+
+        for item in results:
+            if item.get('renewed'):
+                cname = item['cert_name']
+                renewed_names.append(cname)
+                live_cert, live_key = acme.live_paths(cname)
+                if cname.startswith('caddy-'):
+                    site_id = cname[len('caddy-'):]
+                    if SERVICE_CADDY in self.engines or self._caddy_manager is not None:
+                        self._get_caddy_manager()._stage_cert_files(site_id, live_cert, live_key)
+                        caddy_changed = True
+                elif SERVICE_SINGBOX in self.engines:
+                    dest_cert, dest_key = self._stage_singbox_certs(live_cert, live_key, site_id=cname)
+                    singbox_changed_paths.extend((dest_cert, dest_key))
+            elif item.get('status') == 'failed':
+                failed_names.append(item.get('cert_name', ''))
+
+        reloaded_caddy = False
+        if caddy_changed and SERVICE_CADDY in self.engines:
+            caddy_engine = self.engines[SERVICE_CADDY]
+            cur_rel = caddy_engine.pointer('current') if hasattr(caddy_engine, 'pointer') else None
+            if cur_rel and caddy_engine.backend.active():
+                rel_dir = caddy_engine.root / cur_rel
+                if hasattr(caddy_engine.backend, 'reload'):
+                    try:
+                        caddy_engine.backend.reload(rel_dir)
+                    except HotReloadUnavailable:
+                        caddy_engine.backend.activate(rel_dir)
+                else:
+                    caddy_engine.backend.activate(rel_dir)
+                reloaded_caddy = True
+
+        restarted_singbox = []
+        if singbox_changed_paths and SERVICE_SINGBOX in self.engines:
+            sb_engine = self.engines[SERVICE_SINGBOX]
+            sb_instances = self._get_singbox_instances()
+            if sb_instances is not None and sb_instances.enabled() and sb_instances.has_instances():
+                restarted_singbox = sb_instances.restart_instances_referencing_paths(singbox_changed_paths)
+            else:
+                cur_rel = sb_engine.pointer('current') if hasattr(sb_engine, 'pointer') else None
+                if cur_rel and sb_engine.backend.active():
+                    cfg_path = sb_engine.root / cur_rel / SINGBOX_PROFILE.config_filename
+                    if cfg_path.is_file():
+                        referenced = {str(Path(p)) for p in SingboxInstanceManager._extract_cert_paths(cfg_path.read_text(encoding='utf-8'))}
+                        if referenced & {str(Path(p)) for p in singbox_changed_paths}:
+                            sb_engine.backend.activate(sb_engine.root / cur_rel)
+                            restarted_singbox = ['legacy']
+
+        self.refresh_certificate_summary()
+        return {
+            'checked': len(results),
+            'renewed': renewed_names,
+            'failed': failed_names,
+            'reloaded_caddy': reloaded_caddy,
+            'restarted_singbox': restarted_singbox,
+        }
 
     def status(self, service=SERVICE_SINGBOX):
         if service not in self.engines:
@@ -1663,6 +1896,7 @@ class RuntimeCoordinator:
                     if sid == 'landing' or sid.startswith('node-'):
                         caddy_mgr.remove_site(sid, job_id=self._derived_caddy_job_id(caddy_job_id + ':' + sid), guard=guard)
             self._sync_nft_user_counters([])
+            self.refresh_certificate_summary()
             return result
 
         spec = job['deployment']
@@ -1707,6 +1941,7 @@ class RuntimeCoordinator:
                 except Exception:
                     pass
             self._sync_nft_user_counters([])
+            self.refresh_certificate_summary()
             return singbox_result
 
         overrides, staged_primary, deferred_primary = self._prepare_node_tls_and_caddy(
@@ -1775,6 +2010,7 @@ class RuntimeCoordinator:
 
         self._prune_landing_sites(active_site_ids, caddy_job_id, guard)
         self._sync_nft_user_counters(collect_spec_user_marks(spec))
+        self.refresh_certificate_summary()
 
         for sk in spec.get('returned_adoptions') or []:
             try:

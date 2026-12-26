@@ -73,7 +73,12 @@ def receive_job(connection):
             raise ValueError('Invalid runtime request')
         data += block
     job = json.loads(data)
-    if isinstance(job, dict) and set(job) == {'type'} and job.get('type') in ('adopt.scan_privileged', 'nft.read_user_counters'):
+    if isinstance(job, dict) and set(job) == {'type'} and job.get('type') in (
+        'adopt.scan_privileged',
+        'nft.read_user_counters',
+        'acme.check_due',
+        'acme.renew_due',
+    ):
         return job
     if isinstance(job, dict) and set(job) == {'type', 'sha256', 'bundle_b64'} and job.get('type') == 'agent.self_upgrade':
         return job
@@ -169,6 +174,18 @@ def serve_connection(connection, engine, agent_uid):
             result = {
                 'status': 'success',
                 'output': NftUserCounters(state_root).read(),
+                'error': None,
+            }
+        elif job.get('type') == 'acme.check_due':
+            result = {
+                'status': 'success',
+                'output': engine.check_due_certificates(),
+                'error': None,
+            }
+        elif job.get('type') == 'acme.renew_due':
+            result = {
+                'status': 'success',
+                'output': engine.renew_due_certificates(),
                 'error': None,
             }
         elif job.get('type') == 'agent.self_upgrade':

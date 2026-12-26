@@ -143,6 +143,60 @@ def read_nft_user_counters():
     return None
 
 
+def check_due_certificates():
+    """Fast check for expiring managed ACME certificates via the local root helper."""
+    if not available():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(SOCKET)
+            import struct
+            if struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != 0:
+                return None
+            connection.sendall(json.dumps({'type': 'acme.check_due'}).encode('utf-8') + b'\n')
+            connection.settimeout(15)
+            data = b''
+            while not data.endswith(b'\n'):
+                block = connection.recv(32769 - len(data))
+                if not block or len(data) + len(block) > 32768:
+                    return None
+                data += block
+            result = json.loads(data)
+            if isinstance(result, dict) and result.get('status') == 'success' and isinstance(result.get('output'), dict):
+                return result['output']
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def renew_due_certificates():
+    """Trigger due ACME renewal and targeted sing-box/Caddy reload via the local root helper."""
+    if not available():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(SOCKET)
+            import struct
+            if struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != 0:
+                return None
+            connection.sendall(json.dumps({'type': 'acme.renew_due'}).encode('utf-8') + b'\n')
+            connection.settimeout(600)
+            data = b''
+            while not data.endswith(b'\n'):
+                block = connection.recv(32769 - len(data))
+                if not block or len(data) + len(block) > 32768:
+                    return None
+                data += block
+            result = json.loads(data)
+            if isinstance(result, dict) and result.get('status') == 'success' and isinstance(result.get('output'), dict):
+                return result['output']
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def request_self_upgrade(bundle_bytes, expected_sha256):
     """Send a SHA256-pinned Agent bundle to the root helper for atomic self-upgrade."""
     if not self_upgrade_available():

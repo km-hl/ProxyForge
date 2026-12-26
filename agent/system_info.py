@@ -1,6 +1,7 @@
 """Read-only inventory; no user-controlled command arguments."""
 import hashlib
 import ipaddress
+import json
 import platform
 from pathlib import Path
 import socket
@@ -133,6 +134,43 @@ def read_nftables_capable(path=Path("/var/lib/proxyforge-runtime/nft-capable")):
     return None
 
 
+def read_certificates_summary(path=Path("/var/lib/proxyforge-runtime/certificates.json")):
+    """Read root helper's secret-free ACME certificate summary for Agent heartbeats."""
+    target = Path(path)
+    try:
+        if target.is_symlink() or not target.is_file():
+            return []
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    items = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        cert_name = str(entry.get("cert_name") or "").strip()[:64]
+        domain = str(entry.get("domain") or "").strip()[:128]
+        if not cert_name or not domain:
+            continue
+        status = str(entry.get("status") or "unverified").strip()
+        if status not in ("valid", "expiring", "expired", "unverified"):
+            status = "unverified"
+        days = entry.get("days")
+        items.append({
+            "cert_name": cert_name,
+            "domain": domain,
+            "tls_mode": str(entry.get("tls_mode") or "")[:32],
+            "status": status,
+            "expires": str(entry.get("expires") or "")[:64],
+            "days": int(days) if type(days) is int else None,
+            "last_renewal_status": str(entry.get("last_renewal_status") or "none")[:32],
+        })
+        if len(items) >= 32:
+            break
+    return items
+
+
 def collect(instance_id, *, allow_network=False):
     system, version = os_release()
     machine = platform.machine().lower()
@@ -161,6 +199,7 @@ def collect(instance_id, *, allow_network=False):
             "self_upgrade_protocol_version": 1 if self_upgrade_available() else 0,
             "bundle_sha256": read_installed_bundle_sha256(),
             "nftables_capable": read_nftables_capable(),
+            "certificates": read_certificates_summary(),
             "uptime": uptime, "addresses": addresses,
             "supported": (system, version) in SUPPORTED and arch in {"amd64", "arm64"},
             "singbox": singbox_status()}

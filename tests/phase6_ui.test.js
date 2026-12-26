@@ -108,5 +108,5 @@ test('Phase 6 static assets include Caddy auxiliary label, chain outbound mode a
     assert.ok(src.includes('has_xray_xver'), 'Xray xver compatibility hint required');
     assert.ok(src.includes('value="chain"'), 'chain outbound_mode option required in deployment modal');
     assert.ok(src.includes('/agents/deployments/ss-landings'), 'ss-landings API fetch required');
-    assert.match(indexHtml, /agents\.js\?v=phase(?:6|7|8|9|10)-/, 'agents.js cache-bust version must be bumped');
+    assert.match(indexHtml, /agents\.js\?v=phase(?:6|7|8|9|1[0-9])-/, 'agents.js cache-bust version must be bumped');
 });

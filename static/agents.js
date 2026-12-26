@@ -43,6 +43,41 @@ function _escHtml(v) {
     return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function summarizeAgentCertAlert(certs) {
+    if (!Array.isArray(certs) || !certs.length) return null;
+    let hasExpired = false;
+    let hasFailed = false;
+    let minExpiringDays = null;
+    for (const item of certs) {
+        if (!item || typeof item !== 'object') continue;
+        const status = String(item.status || '');
+        const days = typeof item.days === 'number' && Number.isFinite(item.days) ? item.days : null;
+        const lastRenewal = String(item.last_renewal_status || '');
+        if (status === 'expired' || (days !== null && days < 0)) {
+            hasExpired = true;
+        } else if (lastRenewal === 'renewal_failed') {
+            hasFailed = true;
+        } else if (status === 'expiring' || (days !== null && days <= 30)) {
+            const d = days !== null ? Math.max(0, days) : 30;
+            if (minExpiringDays === null || d < minExpiringDays) minExpiringDays = d;
+        }
+    }
+    if (hasExpired) return { level: 'error', label: '证书已过期' };
+    if (hasFailed) return { level: 'error', label: '证书续期失败' };
+    if (minExpiringDays !== null) return { level: 'warn', label: `证书剩 ${minExpiringDays} 天` };
+    return null;
+}
+
+function agentCertStatusText(item) {
+    if (!item || typeof item !== 'object') return '未知';
+    const status = String(item.status || 'unverified');
+    const days = typeof item.days === 'number' && Number.isFinite(item.days) ? item.days : null;
+    if (status === 'expired' || (days !== null && days < 0)) return '已过期';
+    if (status === 'expiring' || (days !== null && days <= 30)) return days !== null ? `临期 (${days} 天)` : '临期';
+    if (status === 'valid') return days !== null ? `正常 (${days} 天)` : '正常';
+    return '待校验';
+}
+
 function formatAgentBytes(bytes) {
     const val = Number(bytes || 0);
     if (!val) return '0 B';
@@ -2454,6 +2489,16 @@ async function refreshAgents() {
                     coreStrip.append(syncPill);
                 }
             }
+            const certAlert = summarizeAgentCertAlert(m.certificates);
+            if (certAlert) {
+                const certPill = document.createElement('button');
+                certPill.type = 'button';
+                certPill.className = `komari-core-pill is-${certAlert.level}`;
+                certPill.style.cursor = 'pointer';
+                certPill.textContent = certAlert.label;
+                certPill.onclick = () => agentAction(agent, 'details').catch(error => showToast(error.message, 'error'));
+                coreStrip.append(certPill);
+            }
             card.append(coreStrip);
 
             // Prominent per-machine nodes & forwards inventory panel
@@ -2653,7 +2698,40 @@ async function agentAction(agent, action, opts = {}) {
     }
     if (action === 'details') {
         const current = await (await fetchAuth('/agents/' + agent.id)).json();
-        openModal('Agent 详情 · ' + agent.name, '<pre id="agent-detail" style="white-space:pre-wrap"></pre>', closeModal, { closeOnly: true });
+        openModal(
+            'Agent 详情 · ' + agent.name,
+            '<div id="agent-cert-summary"></div><pre id="agent-detail" style="white-space:pre-wrap"></pre>',
+            closeModal,
+            { closeOnly: true },
+        );
+        const certBox = document.getElementById('agent-cert-summary');
+        const certs = (current && current.metadata && Array.isArray(current.metadata.certificates))
+            ? current.metadata.certificates
+            : [];
+        if (certBox && certs.length) {
+            const title = document.createElement('div');
+            title.className = 'agent-cert-title';
+            title.textContent = `TLS 证书 (${certs.length})`;
+            const list = document.createElement('div');
+            list.className = 'agent-cert-list';
+            for (const item of certs) {
+                const row = document.createElement('div');
+                row.className = 'agent-cert-row';
+                const left = document.createElement('span');
+                left.className = 'agent-cert-domain';
+                left.textContent = item.domain || item.cert_name || '-';
+                const right = document.createElement('span');
+                const failed = item.last_renewal_status === 'renewal_failed';
+                const bad = item.status === 'expired' || failed || (typeof item.days === 'number' && item.days < 0);
+                const warn = !bad && (item.status === 'expiring' || (typeof item.days === 'number' && item.days <= 30));
+                right.className = `komari-core-pill${bad ? ' is-error' : (warn ? ' is-warn' : ' is-running')}`;
+                const statusLabel = agentCertStatusText(item);
+                right.textContent = failed ? `${statusLabel} · 续期失败` : statusLabel;
+                row.append(left, right);
+                list.append(row);
+            }
+            certBox.append(title, list);
+        }
         document.getElementById('agent-detail').textContent = JSON.stringify(current, null, 2);
         return;
     }
@@ -2946,4 +3024,4 @@ if (typeof document !== 'undefined') {
             refreshAgents();
     }, 30000);
 }
-if (typeof module !== 'undefined' && module.exports) module.exports = { agentStatusLabel, agentCanRunJobs, agentCanManageRuntime, agentCanDeploy, agentCanLand, agentCanChain, agentCanGost, buildQuickInstallCommand };
+if (typeof module !== 'undefined' && module.exports) module.exports = { agentStatusLabel, agentCanRunJobs, agentCanManageRuntime, agentCanDeploy, agentCanLand, agentCanChain, agentCanGost, buildQuickInstallCommand, summarizeAgentCertAlert, agentCertStatusText };

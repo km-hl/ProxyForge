@@ -7,6 +7,7 @@ import random
 import re
 import secrets
 import sys
+import threading
 import time
 import uuid
 
@@ -14,8 +15,14 @@ from .client import Client, AgentConnectionError, CredentialRejected
 from .system_info import collect, warm_public_addresses
 from .adoption import clear_extracted_credentials, last_extracted_credentials, scan_host
 from .jobs import process_job, runner_lock
+from .runtime_client import available as runtime_available
+from .runtime_client import check_due_certificates, renew_due_certificates
 from .self_upgrade import maybe_auto_upgrade
 from .traffic_collector import flush_gost_traffic
+
+CERT_CHECK_INTERVAL = 12 * 3600
+ADOPT_SECRETS_CHUNK_BYTES = 56000
+_cert_renew_state = {"last_checked": 0.0, "worker": None}
 
 
 def save_config(path, config):
@@ -75,6 +82,27 @@ def run(path, once=False):
         return run_loop(path, once)
 
 
+def _chunk_adopted_credential_items(instance_id, items, max_bytes=ADOPT_SECRETS_CHUNK_BYTES):
+    """Split extracted adoption secret items into bounded JSON batches under Controller limit."""
+    batches = []
+    current = []
+    for item in items:
+        candidate = [*current, item]
+        size = len(json.dumps({"instance_id": instance_id, "items": candidate}).encode("utf-8"))
+        if size <= max_bytes:
+            current = candidate
+            continue
+        if current:
+            batches.append(current)
+            current = []
+        single_size = len(json.dumps({"instance_id": instance_id, "items": [item]}).encode("utf-8"))
+        if single_size <= max_bytes:
+            current = [item]
+    if current:
+        batches.append(current)
+    return batches
+
+
 def _flush_adopted_credentials(client, config):
     extracted = last_extracted_credentials()
     if not extracted:
@@ -94,14 +122,55 @@ def _flush_adopted_credentials(client, config):
             break
     if not items:
         return
-    # Keep upload bounded under Controller AgentBodyLimit (16 KiB).
-    while len(items) > 1 and len(json.dumps({"instance_id": config["instance_id"], "items": items}).encode("utf-8")) > 14000:
-        items.pop()
+    batches = _chunk_adopted_credential_items(config["instance_id"], items)
+    if not batches:
+        return
     try:
-        client.post("/api/agent/adoptions/secrets", {"instance_id": config["instance_id"], "items": items}, config["token"])
+        for batch in batches:
+            client.post("/api/agent/adoptions/secrets", {"instance_id": config["instance_id"], "items": batch}, config["token"])
         clear_extracted_credentials()
     except (AgentConnectionError, OSError, ValueError):
         pass
+
+
+def _maybe_schedule_cert_renewal(
+    *,
+    state=None,
+    now_fn=time.monotonic,
+    available_fn=None,
+    check_fn=None,
+    renew_fn=None,
+    interval=CERT_CHECK_INTERVAL,
+):
+    """Fast-check ACME expiry every 12h; run actual certbot renewal asynchronously off the heartbeat loop."""
+    tracker = _cert_renew_state if state is None else state
+    worker = tracker.get("worker")
+    if worker is not None and worker.is_alive():
+        return False
+    is_avail = runtime_available if available_fn is None else available_fn
+    if not is_avail():
+        return False
+    now = float(now_fn())
+    last = float(tracker.get("last_checked") or 0.0)
+    if last > 0.0 and (now - last) < float(interval):
+        return False
+    tracker["last_checked"] = now
+    checker = check_due_certificates if check_fn is None else check_fn
+    res = checker()
+    if not isinstance(res, dict) or int(res.get("due_count") or 0) <= 0:
+        return False
+    renewer = renew_due_certificates if renew_fn is None else renew_fn
+
+    def _run_renew():
+        try:
+            renewer()
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_run_renew, name="proxyforge-acme-renew", daemon=True)
+    tracker["worker"] = thread
+    thread.start()
+    return True
 
 
 def run_loop(path, once=False):
@@ -129,6 +198,10 @@ def run_loop(path, once=False):
                 except (AgentConnectionError, OSError, ValueError):
                     pass
                 if not once:
+                    try:
+                        _maybe_schedule_cert_renewal()
+                    except Exception:
+                        pass
                     try:
                         if maybe_auto_upgrade(client, config, path, result):
                             return 0

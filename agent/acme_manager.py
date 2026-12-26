@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from datetime import datetime, timezone
 import urllib.request
@@ -20,6 +21,9 @@ from .runtime_engine import sync_directory
 ACME_DIRECTORY = 'https://acme-v02.api.letsencrypt.org/directory'
 DEFAULT_STATE_DIR = Path('/var/lib/proxyforge-runtime/acme')
 DEFAULT_RENEWAL_WINDOW = 30 * 86400
+FAILURE_COOLDOWN_SECONDS = 6 * 3600
+CERT_SUMMARY_FILENAME = 'certificates.json'
+MAX_CERT_SUMMARY_ITEMS = 32
 MAX_CERT_BYTES = 256 * 1024
 MAX_KEY_BYTES = 64 * 1024
 MAX_CREDENTIAL_BYTES = 1024
@@ -696,13 +700,123 @@ class AcmeManager:
         live_dir = self.state_dir / 'live' / name
         return live_dir / 'fullchain.pem', live_dir / 'privkey.pem'
 
-    def record_status(self, cert_name, domain, status):
+    def record_status(self, cert_name, domain, status, *, now=None):
         name = validate_cert_name(cert_name)
         directory = _private_dir(self.state_dir / 'certificate-status')
+        ts = time.time() if now is None else float(now)
+        at_iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
         atomic_write_json(
             directory / (name + '.json'),
-            {'domain': domain, 'status': status, 'at': datetime.now(timezone.utc).isoformat()},
+            {'domain': domain, 'status': status, 'at': at_iso, 'at_ts': int(ts)},
         )
+
+    def _read_status(self, cert_name):
+        name = validate_cert_name(cert_name)
+        status_path = self.state_dir / 'certificate-status' / (name + '.json')
+        if not status_path.is_file() or status_path.is_symlink():
+            return {}
+        try:
+            data = json.loads(status_path.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _in_failure_cooldown(self, cert_name, *, now=None, cooldown_seconds=FAILURE_COOLDOWN_SECONDS):
+        if not cooldown_seconds or cooldown_seconds <= 0:
+            return False
+        record = self._read_status(cert_name)
+        if record.get('status') != 'renewal_failed':
+            return False
+        ts = time.time() if now is None else float(now)
+        failed_ts = record.get('at_ts')
+        if not isinstance(failed_ts, (int, float)):
+            raw_at = str(record.get('at') or '').strip()
+            if not raw_at:
+                return False
+            try:
+                failed_ts = datetime.fromisoformat(raw_at.replace('Z', '+00:00')).timestamp()
+            except ValueError:
+                return False
+        elapsed = ts - float(failed_ts)
+        return 0 <= elapsed < float(cooldown_seconds)
+
+    def _managed_records(self, *, active_cert_names=None):
+        manifest_dir = self.state_dir / 'managed'
+        if not manifest_dir.is_dir():
+            return []
+        active_set = set(active_cert_names) if active_cert_names is not None else None
+        records = []
+        for path in sorted(manifest_dir.glob('*.json')):
+            if path.is_symlink():
+                continue
+            try:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(record, dict):
+                    continue
+                name = validate_cert_name(record['cert_name'])
+                domain = validate_domain(record['domain'])
+            except (AcmeError, KeyError, ValueError, OSError):
+                continue
+            if active_set is not None and name not in active_set:
+                continue
+            records.append((name, domain, record))
+        return records
+
+    def list_certificates(self, *, active_cert_names=None, window_seconds=DEFAULT_RENEWAL_WINDOW):
+        items = []
+        for name, domain, record in self._managed_records(active_cert_names=active_cert_names):
+            live_cert, _ = self.live_paths(name)
+            info = certificate_info(live_cert, state_dir=self.state_dir, cert_name=name, runner=self.runner)
+            status = str(info.get('status') or 'unverified')
+            if status not in ('valid', 'expiring', 'expired', 'unverified'):
+                status = 'unverified'
+            days = info.get('days')
+            if days is None and live_cert.is_file() and not live_cert.is_symlink():
+                if not is_due_for_renewal(live_cert, window_seconds=window_seconds, runner=self.runner):
+                    status = 'valid'
+            last_renewal = info.get('last_renewal') if isinstance(info.get('last_renewal'), dict) else {}
+            items.append({
+                'cert_name': name,
+                'domain': domain,
+                'tls_mode': str(record.get('tls_mode') or 'acme_http')[:32],
+                'status': status,
+                'expires': str(info.get('expires') or '')[:64],
+                'days': int(days) if type(days) is int else None,
+                'last_renewal_status': str(last_renewal.get('status') or 'none')[:32],
+            })
+            if len(items) >= MAX_CERT_SUMMARY_ITEMS:
+                break
+        return items
+
+    def write_certificates_summary(self, summary_path, *, active_cert_names=None, window_seconds=DEFAULT_RENEWAL_WINDOW):
+        from .runtime_engine import write_json
+        target = Path(summary_path)
+        if target.is_symlink():
+            raise AcmeError('Refusing symlinked certificate summary target')
+        items = self.list_certificates(active_cert_names=active_cert_names, window_seconds=window_seconds)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_json(target, items, mode=0o644)
+        return items
+
+    def check_due_certificates(
+        self,
+        *,
+        active_cert_names=None,
+        window_seconds=DEFAULT_RENEWAL_WINDOW,
+        cooldown_seconds=FAILURE_COOLDOWN_SECONDS,
+        now=None,
+    ):
+        due = []
+        cooldown = []
+        for name, _domain, _record in self._managed_records(active_cert_names=active_cert_names):
+            live_cert, _ = self.live_paths(name)
+            if not is_due_for_renewal(live_cert, window_seconds=window_seconds, runner=self.runner):
+                continue
+            if self._in_failure_cooldown(name, now=now, cooldown_seconds=cooldown_seconds):
+                cooldown.append(name)
+            else:
+                due.append(name)
+        return {'due': due, 'cooldown': cooldown, 'due_count': len(due)}
 
     def _certbot_isolated_args(self, cert_name):
         base = _private_dir(self.state_dir / 'acme' / cert_name)
@@ -868,21 +982,37 @@ class AcmeManager:
         )
         return live_cert, live_key
 
-    def renew_due_certificates(self, *, window_seconds=DEFAULT_RENEWAL_WINDOW, force=False):
+    def renew_due_certificates(
+        self,
+        *,
+        window_seconds=DEFAULT_RENEWAL_WINDOW,
+        force=False,
+        active_cert_names=None,
+        cooldown_seconds=FAILURE_COOLDOWN_SECONDS,
+        now=None,
+    ):
         manifest_dir = self.state_dir / 'managed'
         if not manifest_dir.is_dir():
             return []
+        active_set = set(active_cert_names) if active_cert_names is not None else None
         results = []
         for path in sorted(manifest_dir.glob('*.json')):
             if path.is_symlink():
                 continue
+            name = path.stem
+            domain = ''
             try:
                 record = json.loads(path.read_text(encoding='utf-8'))
                 name = validate_cert_name(record['cert_name'])
                 domain = validate_domain(record['domain'])
+                if active_set is not None and name not in active_set:
+                    continue
                 live_cert, _ = self.live_paths(name)
                 if not force and not is_due_for_renewal(live_cert, window_seconds=window_seconds, runner=self.runner):
                     results.append({'cert_name': name, 'domain': domain, 'status': 'valid', 'renewed': False, 'error': None})
+                    continue
+                if not force and self._in_failure_cooldown(name, now=now, cooldown_seconds=cooldown_seconds):
+                    results.append({'cert_name': name, 'domain': domain, 'status': 'cooldown', 'renewed': False, 'error': None})
                     continue
                 self.ensure_certificate(
                     name,
@@ -895,11 +1025,18 @@ class AcmeManager:
                     propagation_seconds=record.get('propagation_seconds', 60),
                     renew=True,
                 )
+                if now is not None:
+                    self.record_status(name, domain, 'issued_or_renewed', now=now)
                 results.append({'cert_name': name, 'domain': domain, 'status': 'renewed', 'renewed': True, 'error': None})
             except (AcmeError, KeyError, ValueError, OSError) as exc:
+                if now is not None and domain:
+                    try:
+                        self.record_status(name, domain, 'renewal_failed', now=now)
+                    except (AcmeError, OSError):
+                        pass
                 results.append({
-                    'cert_name': path.stem,
-                    'domain': '',
+                    'cert_name': name,
+                    'domain': domain,
                     'status': 'failed',
                     'renewed': False,
                     'error': str(exc) if isinstance(exc, AcmeError) else type(exc).__name__,

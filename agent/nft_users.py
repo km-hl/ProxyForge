@@ -166,10 +166,11 @@ class NftUserCounters:
                 return {
                     'signature': str(data.get('signature') or ''),
                     'epoch': str(data.get('epoch') or ''),
+                    'mark_ids': normalize_mark_ids(data.get('mark_ids')),
                 }
         except (OSError, ValueError):
             pass
-        return {'signature': '', 'epoch': ''}
+        return {'signature': '', 'epoch': '', 'mark_ids': []}
 
     def _record_capable(self, capable):
         try:
@@ -202,19 +203,41 @@ class NftUserCounters:
         script = render_user_nft_script(ids, table=self.table)
         sig = hashlib.sha256(script.encode('utf-8')).hexdigest()
         if sig == self.state['signature'] and ((not ids and not exists) or (ids and exists)):
+            if self.state.get('mark_ids') != ids:
+                self.state = {'signature': sig, 'epoch': self.state['epoch'], 'mark_ids': ids}
+                _atomic_write_json(self.state_path, self.state, mode=0o600)
             return {'ok': True, 'capable': True, 'changed': False, 'epoch': self.state['epoch']}
         proc = self.runner(['-f', '-'], script)
         if proc is None or proc.returncode != 0:
             return {'ok': False, 'capable': False, 'epoch': self.state['epoch']}
         epoch = 'nft-' + secrets.token_hex(8)
-        self.state = {'signature': sig, 'epoch': epoch}
+        self.state = {'signature': sig, 'epoch': epoch, 'mark_ids': ids}
         _atomic_write_json(self.state_path, self.state, mode=0o600)
         return {'ok': True, 'capable': True, 'changed': True, 'epoch': epoch}
+
+    def ensure_restored(self):
+        """Recreate `table inet proxyforge_users` after a host reboot when persisted `mark_ids` exist."""
+        saved_ids = normalize_mark_ids(self.state.get('mark_ids'))
+        if not saved_ids:
+            return {'ok': True, 'restored': False, 'epoch': self.state['epoch']}
+        exists, available = self._table_exists()
+        if not available:
+            self._record_capable(False)
+            return {'ok': False, 'restored': False, 'epoch': self.state['epoch']}
+        if exists:
+            return {'ok': True, 'restored': False, 'epoch': self.state['epoch']}
+        res = self.sync(saved_ids)
+        return {'ok': bool(res.get('ok')), 'restored': bool(res.get('changed')), 'epoch': res.get('epoch', '')}
 
     def read(self):
         proc = self.runner(['list', 'counters', 'table', 'inet', self.table], None)
         if proc is None or proc.returncode != 0:
-            return {'totals': {}, 'epoch': self.state['epoch']}
+            restored = self.ensure_restored()
+            if not restored.get('restored'):
+                return {'totals': {}, 'epoch': self.state['epoch']}
+            proc = self.runner(['list', 'counters', 'table', 'inet', self.table], None)
+            if proc is None or proc.returncode != 0:
+                return {'totals': {}, 'epoch': self.state['epoch']}
         totals = parse_user_counters(proc.stdout or '', table=self.table)
         epoch = self.state['epoch'] or 'nft-0'
         for item in totals.values():

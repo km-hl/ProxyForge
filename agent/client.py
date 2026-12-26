@@ -49,6 +49,13 @@ ALLOWED_ENDPOINTS = frozenset((
 ALLOWED_GET_ENDPOINTS = frozenset((
     "/api/agent/package.tar.gz",
 ))
+BATCH_POST_ENDPOINTS = frozenset((
+    "/api/agent/adoptions/secrets",
+    "/api/agent/traffic",
+))
+DEFAULT_REQUEST_LIMIT = 16384
+BATCH_REQUEST_LIMIT = 65536
+MAX_RESPONSE_BYTES = 512 * 1024
 
 
 class Client:
@@ -67,7 +74,8 @@ class Client:
                 r'/api/agent/jobs/[a-f0-9]{32}/(start|result|renew)', path):
             raise ValueError("Unsupported Agent endpoint")
         content = json.dumps(payload).encode("utf-8")
-        if len(content) > 16384:
+        request_limit = BATCH_REQUEST_LIMIT if path in BATCH_POST_ENDPOINTS else DEFAULT_REQUEST_LIMIT
+        if len(content) > request_limit:
             raise AgentConnectionError("Agent request too large")
         headers = {"Content-Type": "application/json"}
         if token:
@@ -75,8 +83,8 @@ class Client:
         request = urllib.request.Request(self.server + path, data=content, headers=headers, method="POST")
         try:
             with self.opener.open(request, timeout=15) as response:
-                raw = response.read(65537)
-                if len(raw) > 65536:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
                     raise AgentConnectionError("Controller response too large")
                 result = json.loads(raw)
                 if not isinstance(result, dict):

@@ -26,6 +26,14 @@ SourceKey = constr(strict=True, pattern=r"^adopt-[a-f0-9]{16}$")
 Token = constr(strict=True, min_length=40, max_length=128)
 
 
+DEFAULT_AGENT_BODY_LIMIT = 16384
+BATCH_AGENT_BODY_LIMIT = 65536
+BATCH_AGENT_BODY_PATHS = frozenset((
+    "/api/agent/adoptions/secrets",
+    "/api/agent/traffic",
+))
+
+
 class AgentBodyLimit:
     def __init__(self, app):
         self.app = app
@@ -33,14 +41,16 @@ class AgentBodyLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith(("/api/agent/", "/api/agents")):
             return await self.app(scope, receive, send)
+        limit = BATCH_AGENT_BODY_LIMIT if scope["path"] in BATCH_AGENT_BODY_PATHS else DEFAULT_AGENT_BODY_LIMIT
         chunks, total = [], 0
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
                 return
             total += len(message.get("body", b""))
-            if total > 16384:
-                return await JSONResponse({"detail": "Agent request exceeds 16 KiB"}, status_code=413)(scope, receive, send)
+            if total > limit:
+                limit_label = "64 KiB" if limit == BATCH_AGENT_BODY_LIMIT else "16 KiB"
+                return await JSONResponse({"detail": f"Agent request exceeds {limit_label}"}, status_code=413)(scope, receive, send)
             chunks.append(message.get("body", b""))
             if not message.get("more_body"):
                 break
@@ -64,6 +74,16 @@ class SingboxStatus(Payload):
     running: StrictBool = False
     version: ShortText = ""
     status: constr(strict=True, max_length=32) = "not_installed"
+
+
+class CertificateItem(Payload):
+    cert_name: constr(strict=True, max_length=64)
+    domain: ShortText
+    tls_mode: constr(strict=True, max_length=32) = ""
+    status: Literal["valid", "expiring", "expired", "unverified"] = "unverified"
+    expires: ShortText = ""
+    days: Optional[StrictInt] = None
+    last_renewal_status: constr(strict=True, max_length=32) = "none"
 
 
 class AdoptServiceItem(Payload):
@@ -147,6 +167,7 @@ class AgentMetadata(Payload):
     self_upgrade_protocol_version: StrictInt = Field(default=0, ge=0, le=1000)
     bundle_sha256: ShortText = ""
     nftables_capable: Optional[StrictBool] = None
+    certificates: list[CertificateItem] = Field(default_factory=list, max_length=32)
     uptime: StrictInt = Field(default=0, ge=0)
     addresses: list[ShortText] = Field(default_factory=list, max_length=16)
     supported: StrictBool = False
