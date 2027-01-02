@@ -72,6 +72,36 @@ class LandingStoreTest(unittest.TestCase):
         self.put(3)
         self.assertEqual(self.claim()['deployment']['password'], secret)
 
+    def test_landing_remove_accepts_stopped_and_not_installed_outputs(self):
+        self.put()
+        self.complete(self.claim())
+        self.put(1, remove=True)
+        removal = self.claim()
+        self.assertEqual(removal['type'], 'landing.remove')
+        stopped = {
+            'status': 'success',
+            'output': {'installed': True, 'running': False, 'version': '1.14.2', 'status': 'stopped'},
+            'error': None,
+        }
+        self.complete(removal, stopped)
+        self.assertEqual(self.store.list_jobs(self.identifier)[0]['status'], 'success')
+
+        self.put(2)
+        apply_job = self.claim()
+        with self.assertRaises(JobConflict):
+            self.complete(apply_job, stopped)
+        self.complete(apply_job)
+
+        self.put(3, remove=True)
+        removal2 = self.claim()
+        not_installed = {
+            'status': 'success',
+            'output': {'installed': False, 'running': False, 'version': '', 'status': 'not_installed'},
+            'error': None,
+        }
+        self.complete(removal2, not_installed)
+        self.assertEqual(self.store.list_jobs(self.identifier)[0]['status'], 'success')
+
     def test_dedicated_capability_protocol_ownership_and_generic_job_gate(self):
         self.store.heartbeat(self.token, {**self.info, 'landing_protocol_version': 0}, '')
         with self.assertRaises(JobConflict):

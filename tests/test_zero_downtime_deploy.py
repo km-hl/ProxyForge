@@ -385,6 +385,28 @@ class SplitRuntimeConfigsTest(unittest.TestCase):
 
 
 class SingboxInstanceManagerTest(unittest.TestCase):
+    def test_lease_loss_stops_further_instance_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctl = _FakeSystemctl()
+            backend = _FakeBackend(runtime_engine.SINGBOX_PROFILE)
+            engine = runtime_engine.RuntimeEngine(root, backend, 'amd64', _fake_downloader('sing-box'))
+            mgr = runtime_engine.SingboxInstanceManager(root, backend=backend, systemctl_runner=ctl, probe_tcp=False)
+            mgr.ensure_template_unit = lambda: None
+            mgr._existing_disk_instances = lambda: {'node-a': '', 'node-b': ''}
+            mgr.active_instances = lambda: set()
+            mgr._unit_active = lambda _: False
+
+            def guard():
+                if ctl.calls:
+                    raise runtime_engine.RuntimeCancelled()
+
+            for action, expected in [('singbox.stop', 'stop'), ('singbox.restart', 'reset-failed')]:
+                ctl.calls.clear()
+                with self.assertRaises(runtime_engine.RuntimeCancelled):
+                    mgr.control_all(action, engine, {'id': 'a' * 32}, guard=guard)
+                self.assertEqual([cmd[0] for cmd in ctl.calls], [expected])
+
     def test_add_edit_remove_never_restarts_unchanged_peers_and_cuts_over_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'runtime'

@@ -14,6 +14,8 @@ HANDOFF.md
 AGENTS.md
 CLAUDE.md
 MEMORY.md
+PLAN.md
+TODO.md
 
 # Local development artifacts
 docs/NETWORK_SETTINGS_PLAN.md
@@ -25,3 +27,5 @@ test-results
 playwright-report
 .coverage
 htmlcov
+
+target

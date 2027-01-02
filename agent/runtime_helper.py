@@ -82,6 +82,8 @@ def receive_job(connection):
         return job
     if isinstance(job, dict) and set(job) == {'type', 'sha256', 'bundle_b64'} and job.get('type') == 'agent.self_upgrade':
         return job
+    if isinstance(job, dict) and set(job) == {'type', 'sha256'} and job.get('type') == 'agent.rust_upgrade':
+        return job
     expected = {'id', 'type', 'payload', 'deployment_revision'}
     if isinstance(job, dict) and job.get('type') in CONFIG_ACTIONS:
         expected.add('deployment')
@@ -188,6 +190,11 @@ def serve_connection(connection, engine, agent_uid):
                 'output': engine.renew_due_certificates(),
                 'error': None,
             }
+        elif job.get('type') == 'agent.rust_upgrade':
+            from .self_upgrade import apply_rust_upgrade
+            out = apply_rust_upgrade(job['sha256'])
+            restart_after_reply = True
+            result = {'status': 'success', 'output': out, 'error': None}
         elif job.get('type') == 'agent.self_upgrade':
             import base64
             from .self_upgrade import apply_bundle

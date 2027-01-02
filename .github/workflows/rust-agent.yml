@@ -1,0 +1,34 @@
+name: Rust Agent
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check pinned toolchain and workspace
+        run: |
+          rustup show active-toolchain
+          cargo fmt --all --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo test --workspace --locked stalled_renewal -- --ignored
+          cargo build --workspace --locked
+      - name: Exercise Python Controller and Rust Agent over loopback
+        run: |
+          python -m pip --isolated install --require-hashes --only-binary=:all: -r requirements/dev.txt
+          test -x target/debug/proxyforge-agent
+          python -m unittest discover -s tests -p test_rust_agent.py -v

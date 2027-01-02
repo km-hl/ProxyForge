@@ -1,0 +1,38 @@
+{
+  "transport": {
+    "post": ["/api/agent/register", "/api/agent/heartbeat", "/api/agent/jobs/claim", "/api/agent/adoptions", "/api/agent/adoptions/secrets", "/api/agent/traffic", "/api/agent/best-exit"],
+    "get": ["/api/agent/package.tar.gz"],
+    "job_actions": ["start", "renew", "result"],
+    "batch": ["/api/agent/traffic", "/api/agent/adoptions/secrets"],
+    "request_bytes": 16384, "batch_bytes": 65536, "response_bytes": 524288,
+    "post_errors": {"401": "CredentialRejected", "403": "CredentialRejected", "404": "JobRejected", "409": "JobRejected", "429": "AgentConnectionError", "500": "AgentConnectionError"}
+  },
+  "heartbeat": {
+    "instance_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "hostname": "node.example", "machine_id": "", "os": "debian", "os_version": "12",
+    "arch": "amd64", "agent_version": "0.6.0", "protocol_version": 1,
+    "job_protocol_version": 1, "runtime_protocol_version": 1,
+    "deployment_protocol_version": 0, "landing_protocol_version": 0,
+    "chain_protocol_version": 0, "gost_protocol_version": 0, "self_upgrade_protocol_version": 0,
+    "bundle_sha256": "", "nftables_capable": false, "certificates": [],
+    "uptime": 120, "addresses": ["192.0.2.1"], "supported": true,
+    "singbox": {"installed": false, "running": false, "version": "", "status": "not_installed"}
+  },
+  "registration_extra": {"registration_token": "pfreg_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"},
+  "registered": {"agent_id": "cccccccccccccccccccccccccccccccc", "agent_token": "pfagt_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "protocol_version": 1, "heartbeat_interval": 30},
+  "heartbeat_reply": {"status": "ok", "protocol_version": 1, "job_protocol_version": 1, "compatible": true, "heartbeat_interval": 30},
+  "claim": {"instance_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "idle": {"job": null},
+  "assigned": {"job": {
+    "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "type": "singbox.start",
+    "job_protocol_version": 1, "payload": {}, "lease_token": "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
+    "deployment_revision": "a52c6ea353efc07dea7cd9966d2101a2163d6d5b5fd5ac313fd84db340d3aa11"
+  }},
+  "lease": {"lease_token": "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL"},
+  "started": {"status": "running"},
+  "renewed": {"lease_until": 1060},
+  "success": {"status": "success", "output": {"installed": true, "running": true, "version": "1.0", "status": "running"}, "error": null},
+  "failure": {"status": "failed", "output": null, "error": "runtime_unavailable"},
+  "spec": {"z": 1, "a": "测试🌐"},
+  "spec_hash": "badd410915ff430e191f7299c3296643c209542cb271569b254ed262e878337f"
+}

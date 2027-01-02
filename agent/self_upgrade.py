@@ -316,3 +316,44 @@ def maybe_auto_upgrade(
     except Exception:
         _save_cooldown(state_path, {'failed_sha256': latest, 'failed_at': now})
         return False
+
+
+def apply_rust_upgrade(expected, *, root=INSTALL_ROOT, owner=0):
+    """Only install a locally staged, administrator-pinned transition."""
+    import platform
+    import stat
+
+    def trusted(path, limit):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+            meta = os.fstat(file.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != owner or meta.st_mode & 0o022:
+                raise ValueError('Unsafe release file')
+            data = file.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError('Release file too large')
+            return data
+
+    meta = root.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != owner or meta.st_mode & 0o022:
+        raise ValueError('Unsafe release directory')
+    previous, target = trusted(root / 'rust-upgrade', 160).decode('ascii').split()
+    if not valid_sha256(expected) or target != expected or previous == target:
+        raise ValueError('Unapproved release')
+    binary = root / 'proxyforge-agent'
+    current = trusted(binary, 32 << 20)
+    candidate = trusted(root / 'proxyforge-agent.next', 32 << 20)
+    if hashlib.sha256(current).hexdigest() != previous or hashlib.sha256(candidate).hexdigest() != target:
+        raise ValueError('Release mismatch')
+    machine = {'x86_64': 62, 'aarch64': 183}.get(platform.machine())
+    if (len(candidate) < 64 or candidate[:7] != b'\x7fELF\x02\x01\x01'
+            or int.from_bytes(candidate[18:20], 'little') != machine):
+        raise ValueError('Unsupported release')
+    directory = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        _atomic_write_file(root / 'proxyforge-agent.previous', current, 0o755)
+        os.fsync(directory)
+        _atomic_write_file(binary, candidate, 0o755)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return {'sha256': target}

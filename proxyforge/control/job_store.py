@@ -158,8 +158,17 @@ class JobStoreMixin:
             if db.execute("SELECT 1 FROM jobs WHERE agent_id=? AND status IN ('assigned','running')",
                           (agent_id,)).fetchone():
                 return None
-            row = db.execute("SELECT * FROM jobs WHERE agent_id=? AND status='pending' ORDER BY created_at,rowid LIMIT 1",
-                             (agent_id,)).fetchone()
+            metadata = json.loads(agent["metadata"])
+            status_only = bool(metadata.get("status_jobs_only"))
+            singbox_only = bool(metadata.get("singbox_jobs_only"))
+            row = db.execute(
+                """SELECT * FROM jobs WHERE agent_id=? AND status='pending'
+                   AND (?=0 OR type='singbox.status')
+                   AND (?=0 OR type IN ('singbox.status','singbox.install','singbox.start',
+                                        'singbox.stop','singbox.restart','singbox.rollback'))
+                   ORDER BY created_at,rowid LIMIT 1""",
+                (agent_id, status_only, singbox_only),
+            ).fetchone()
             if not row:
                 return None
             self._runtime_capability(agent, row['type'])
@@ -175,8 +184,12 @@ class JobStoreMixin:
             return result
 
     def _runtime_capability(self, agent, action):
+        metadata = json.loads(agent['metadata'])
+        if metadata.get('status_jobs_only') and action != 'singbox.status':
+            raise JobConflict()
+        if metadata.get('singbox_jobs_only') and action not in ('singbox.status', *SINGBOX_ACTIONS):
+            raise JobConflict()
         if action in RUNTIME_ACTIONS:
-            metadata = json.loads(agent['metadata'])
             if metadata.get('runtime_protocol_version') != 1 or metadata.get('supported') is not True:
                 raise JobConflict()
             if action in DEPLOYMENT_ACTIONS and metadata.get('deployment_protocol_version') != 1:
@@ -221,8 +234,8 @@ class JobStoreMixin:
             status = result["status"]
             if row['type'] in CONFIG_ACTIONS and status == 'success':
                 output = result.get('output') or {}
-                allow_idle = False
-                if row['type'] == 'landing.apply' and row['secret_payload']:
+                allow_idle = row['type'].endswith('.remove')
+                if not allow_idle and row['type'] == 'landing.apply' and row['secret_payload']:
                     try:
                         spec = self._decrypt_spec(db, row['secret_payload'])
                         allow_idle = bool(

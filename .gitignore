@@ -45,3 +45,5 @@ TODO.md
 /playwright-report/
 /.coverage
 /htmlcov/
+
+/target/

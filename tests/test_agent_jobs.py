@@ -45,6 +45,44 @@ class QueueTest(unittest.TestCase):
     def report(self, job, result=None, enrolled=None):
         return self.store.report_job((enrolled or self.first)['agent_token'], job['id'], job['lease_token'], result)
 
+    def test_singbox_only_filters_pending_and_new_jobs(self):
+        agent_id = self.first['agent_id']
+        scan = self.store.create_job(agent_id, uuid.uuid4().hex, 'adopt_scan')
+        limited = dict(capable(), supported=True, runtime_protocol_version=1, singbox_jobs_only=True)
+        self.store.heartbeat(self.first['agent_token'], limited, '')
+        for action in ('adopt_scan', 'caddy.start'):
+            with self.assertRaises(JobConflict):
+                self.store.create_job(agent_id, uuid.uuid4().hex, action)
+        self.store.create_job(agent_id, uuid.uuid4().hex, 'singbox.start')
+        job = self.claim()
+        self.assertEqual(job['type'], 'singbox.start')
+        self.report(job)
+        self.store.heartbeat(self.first['agent_token'], dict(limited, status_jobs_only=True), '')
+        with self.assertRaises(JobConflict):
+            self.report(job, RESULT)
+        self.store.heartbeat(self.first['agent_token'], limited, '')
+        self.report(job, RESULT)
+        self.assertIsNone(self.claim())
+        self.store.heartbeat(self.first['agent_token'], capable(), '')
+        self.assertEqual(self.claim()['id'], scan['id'])
+
+    def test_status_only_leaves_older_scan_pending(self):
+        agent_id = self.first['agent_id']
+        scan = self.store.create_job(agent_id, uuid.uuid4().hex, 'adopt_scan')
+        self.store.heartbeat(self.first['agent_token'], dict(capable(), status_jobs_only=True), '')
+        with self.assertRaises(JobConflict):
+            self.store.create_job(agent_id, uuid.uuid4().hex, 'adopt_scan')
+        status = self.create()
+        job = self.claim()
+        self.assertEqual(job['id'], status['id'])
+        self.report(job)
+        self.report(job, RESULT)
+        self.assertIsNone(self.claim())
+        self.store.heartbeat(self.first['agent_token'], capable(), '')
+        restored = self.claim()
+        self.assertEqual(restored['id'], scan['id'])
+        self.assertEqual(restored['attempts'], 1)
+
     def test_idempotent_creation_and_atomic_single_claim(self):
         request = uuid.uuid4().hex
         with concurrent.futures.ThreadPoolExecutor(8) as pool:

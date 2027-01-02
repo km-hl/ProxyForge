@@ -1502,18 +1502,22 @@ class SingboxInstanceManager:
         keys = sorted(set(disk) | set(self.active_instances()))
         if action == 'singbox.stop':
             for key in keys:
+                guard()
                 self._systemctl(['stop', self._unit_name(key)], check=False, timeout=20)
             if self._unit_active(UNIT):
+                guard()
                 self._systemctl(['stop', UNIT], check=False, timeout=20)
             running = False
         elif action in ('singbox.start', 'singbox.restart'):
             verb = 'restart' if action == 'singbox.restart' else 'start'
             if self._unit_active(UNIT) and disk:
+                guard()
                 self._systemctl(['disable', '--now', UNIT], check=False, timeout=20)
             for key, text in sorted(disk.items()):
                 guard()
                 unit = self._unit_name(key)
                 self._systemctl(['reset-failed', unit], check=False, timeout=5)
+                guard()
                 self._systemctl([verb, unit], check=True, timeout=30)
                 self._wait_instance_healthy(unit, text)
             running = bool(disk)

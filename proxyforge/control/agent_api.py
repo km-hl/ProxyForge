@@ -159,6 +159,8 @@ class AgentMetadata(Payload):
     agent_version: ShortText
     protocol_version: StrictInt = Field(ge=1, le=1000)
     job_protocol_version: StrictInt = Field(default=0, ge=0, le=1000)
+    status_jobs_only: StrictBool = False
+    singbox_jobs_only: StrictBool = False
     runtime_protocol_version: StrictInt = Field(default=0, ge=0, le=1000)
     deployment_protocol_version: StrictInt = Field(default=0, ge=0, le=1000)
     landing_protocol_version: StrictInt = Field(default=0, ge=0, le=1000)
